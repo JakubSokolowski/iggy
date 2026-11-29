@@ -176,6 +176,15 @@ services:
       savescum.role: driver
       savescum.setup_complete: manual
       savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "450"
+      savescum.faults.min_interval_ms: "200"
+      savescum.faults.max_interval_ms: "450"
+      savescum.faults.restart_delay_ms: "350"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "96"
+      savescum.faults.swarm: "true"
 
 volumes:
   iggy0_data: {}
