@@ -1,0 +1,8 @@
+{
+  "name": "iggy-xfer-driver",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "apache-iggy": "0.11.0"
+  }
+}

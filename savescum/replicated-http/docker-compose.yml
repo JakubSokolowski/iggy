@@ -1,0 +1,171 @@
+name: iggy-hunt
+
+services:
+  iggy0:
+    image: apache/iggy:latest
+    command: ["--replica-id", "0", "--with-default-root-credentials"]
+    environment:
+      IGGY_PATH: "/data/iggy"
+      IGGY_ROOT_USERNAME: "iggy"
+      IGGY_ROOT_PASSWORD: "iggy"
+      IGGY_CLUSTER_ENABLED: "true"
+      IGGY_CLUSTER_NAME: "iggy-hunt"
+      IGGY_CLUSTER_AUTH_ENABLED: "true"
+      IGGY_CLUSTER_AUTH_SHARED_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_ENCODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_DECODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_SHARDING_CPU_ALLOCATION: "1"
+      IGGY_SHARDING_PIN_CORES: "false"
+      IGGY_MEMORY_POOL_ENABLED: "false"
+      IGGY_QUIC_ENABLED: "false"
+      IGGY_WEBSOCKET_ENABLED: "false"
+      IGGY_TELEMETRY_ENABLED: "false"
+      IGGY_LOGGING_FILE_ENABLED: "false"
+      IGGY_LOGGING_LEVEL: "info"
+      IGGY_PARTITION_VALIDATE_CHECKSUM: "true"
+      IGGY_TCP_ADDRESS: "0.0.0.0:8090"
+      IGGY_HTTP_ADDRESS: "0.0.0.0:3000"
+      IGGY_CLUSTER_NODES_0_NAME: "iggy0"
+      IGGY_CLUSTER_NODES_0_IP: "10.89.0.11"
+      IGGY_CLUSTER_NODES_0_REPLICA_ID: "0"
+      IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESS: "10.89.0.11"
+      IGGY_CLUSTER_NODES_0_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_0_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA: "9090"
+      IGGY_CLUSTER_NODES_1_NAME: "iggy1"
+      IGGY_CLUSTER_NODES_1_IP: "10.89.0.12"
+      IGGY_CLUSTER_NODES_1_REPLICA_ID: "1"
+      IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESS: "10.89.0.12"
+      IGGY_CLUSTER_NODES_1_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_1_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA: "9090"
+      IGGY_CLUSTER_NODES_2_NAME: "iggy2"
+      IGGY_CLUSTER_NODES_2_IP: "10.89.0.13"
+      IGGY_CLUSTER_NODES_2_REPLICA_ID: "2"
+      IGGY_CLUSTER_NODES_2_ADVERTISED_ADDRESS: "10.89.0.13"
+      IGGY_CLUSTER_NODES_2_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_2_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_2_PORTS_TCP_REPLICA: "9090"
+    volumes:
+      - iggy0_data:/data
+    ports:
+      - "3000:3000"
+
+  iggy1:
+    image: apache/iggy:latest
+    command: ["--replica-id", "1", "--with-default-root-credentials"]
+    environment:
+      IGGY_PATH: "/data/iggy"
+      IGGY_ROOT_USERNAME: "iggy"
+      IGGY_ROOT_PASSWORD: "iggy"
+      IGGY_CLUSTER_ENABLED: "true"
+      IGGY_CLUSTER_NAME: "iggy-hunt"
+      IGGY_CLUSTER_AUTH_ENABLED: "true"
+      IGGY_CLUSTER_AUTH_SHARED_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_ENCODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_DECODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_SHARDING_CPU_ALLOCATION: "1"
+      IGGY_SHARDING_PIN_CORES: "false"
+      IGGY_MEMORY_POOL_ENABLED: "false"
+      IGGY_QUIC_ENABLED: "false"
+      IGGY_WEBSOCKET_ENABLED: "false"
+      IGGY_TELEMETRY_ENABLED: "false"
+      IGGY_LOGGING_FILE_ENABLED: "false"
+      IGGY_LOGGING_LEVEL: "info"
+      IGGY_PARTITION_VALIDATE_CHECKSUM: "true"
+      IGGY_TCP_ADDRESS: "0.0.0.0:8090"
+      IGGY_HTTP_ADDRESS: "0.0.0.0:3000"
+      IGGY_CLUSTER_NODES_0_NAME: "iggy0"
+      IGGY_CLUSTER_NODES_0_IP: "10.89.0.11"
+      IGGY_CLUSTER_NODES_0_REPLICA_ID: "0"
+      IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESS: "10.89.0.11"
+      IGGY_CLUSTER_NODES_0_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_0_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA: "9090"
+      IGGY_CLUSTER_NODES_1_NAME: "iggy1"
+      IGGY_CLUSTER_NODES_1_IP: "10.89.0.12"
+      IGGY_CLUSTER_NODES_1_REPLICA_ID: "1"
+      IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESS: "10.89.0.12"
+      IGGY_CLUSTER_NODES_1_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_1_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA: "9090"
+      IGGY_CLUSTER_NODES_2_NAME: "iggy2"
+      IGGY_CLUSTER_NODES_2_IP: "10.89.0.13"
+      IGGY_CLUSTER_NODES_2_REPLICA_ID: "2"
+      IGGY_CLUSTER_NODES_2_ADVERTISED_ADDRESS: "10.89.0.13"
+      IGGY_CLUSTER_NODES_2_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_2_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_2_PORTS_TCP_REPLICA: "9090"
+    volumes:
+      - iggy1_data:/data
+
+  iggy2:
+    image: apache/iggy:latest
+    command: ["--replica-id", "2", "--with-default-root-credentials"]
+    environment:
+      IGGY_PATH: "/data/iggy"
+      IGGY_ROOT_USERNAME: "iggy"
+      IGGY_ROOT_PASSWORD: "iggy"
+      IGGY_CLUSTER_ENABLED: "true"
+      IGGY_CLUSTER_NAME: "iggy-hunt"
+      IGGY_CLUSTER_AUTH_ENABLED: "true"
+      IGGY_CLUSTER_AUTH_SHARED_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_ENCODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_DECODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_SHARDING_CPU_ALLOCATION: "1"
+      IGGY_SHARDING_PIN_CORES: "false"
+      IGGY_MEMORY_POOL_ENABLED: "false"
+      IGGY_QUIC_ENABLED: "false"
+      IGGY_WEBSOCKET_ENABLED: "false"
+      IGGY_TELEMETRY_ENABLED: "false"
+      IGGY_LOGGING_FILE_ENABLED: "false"
+      IGGY_LOGGING_LEVEL: "info"
+      IGGY_PARTITION_VALIDATE_CHECKSUM: "true"
+      IGGY_TCP_ADDRESS: "0.0.0.0:8090"
+      IGGY_HTTP_ADDRESS: "0.0.0.0:3000"
+      IGGY_CLUSTER_NODES_0_NAME: "iggy0"
+      IGGY_CLUSTER_NODES_0_IP: "10.89.0.11"
+      IGGY_CLUSTER_NODES_0_REPLICA_ID: "0"
+      IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESS: "10.89.0.11"
+      IGGY_CLUSTER_NODES_0_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_0_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA: "9090"
+      IGGY_CLUSTER_NODES_1_NAME: "iggy1"
+      IGGY_CLUSTER_NODES_1_IP: "10.89.0.12"
+      IGGY_CLUSTER_NODES_1_REPLICA_ID: "1"
+      IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESS: "10.89.0.12"
+      IGGY_CLUSTER_NODES_1_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_1_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA: "9090"
+      IGGY_CLUSTER_NODES_2_NAME: "iggy2"
+      IGGY_CLUSTER_NODES_2_IP: "10.89.0.13"
+      IGGY_CLUSTER_NODES_2_REPLICA_ID: "2"
+      IGGY_CLUSTER_NODES_2_ADVERTISED_ADDRESS: "10.89.0.13"
+      IGGY_CLUSTER_NODES_2_PORTS_TCP: "8090"
+      IGGY_CLUSTER_NODES_2_PORTS_HTTP: "3000"
+      IGGY_CLUSTER_NODES_2_PORTS_TCP_REPLICA: "9090"
+    volumes:
+      - iggy2_data:/data
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      IGGY_NODES: "http://10.89.0.11:3000,http://10.89.0.12:3000,http://10.89.0.13:3000"
+    depends_on:
+      iggy0:
+        condition: service_started
+      iggy1:
+        condition: service_started
+      iggy2:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+
+volumes:
+  iggy0_data: {}
+  iggy1_data: {}
+  iggy2_data: {}

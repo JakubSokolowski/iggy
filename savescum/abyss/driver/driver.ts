@@ -1,0 +1,1005 @@
+import * as sdk from "./savescum.ts";
+
+const NODES = (
+  process.env.IGGY_NODES ??
+  "http://10.89.0.11:3000,http://10.89.0.12:3000,http://10.89.0.13:3000"
+)
+  .split(",")
+  .map((s) => s.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+const STREAM_NAME = "abyss_stream";
+const EPHEM_STREAM = "ephem_stream";
+const TOPIC_WAL = "t_wal"; // durability=persisted, high flush threshold (1024 msgs / 1 MiB)
+const TOPIC_SEGDEL = "t_segdel"; // durability=persisted, 1 MiB segments, explicit DELETE segments + writes!
+const TOPIC_AUTOCOMMIT = "t_autocommit"; // durability=persisted + consumer_offset_durability=persisted, auto_commit=true & DELETE consumer-offsets!
+
+interface ApiResp {
+  transportOk: boolean;
+  status: number;
+  text: string;
+  json: unknown;
+}
+
+function fnv1a32(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+function encodeU32LEBase64(val: number): string {
+  const buf = Buffer.alloc(4);
+  buf.writeUInt32LE(val >>> 0, 0);
+  return buf.toString("base64");
+}
+
+let accessToken = "";
+let dumpedDiagCount = 0;
+
+async function apiReq(
+  node: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  timeoutMs = 1200,
+  useAuth = true,
+  check500 = true
+): Promise<ApiResp> {
+  try {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+    }
+    if (useAuth && accessToken) {
+      headers["authorization"] = `Bearer ${accessToken}`;
+    }
+    const res = await fetch(`${node}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    let json: unknown = null;
+    if (text.length > 0) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+    }
+    if (check500 && res.status >= 500 && res.status !== 503 && res.status !== 502 && res.status !== 504) {
+      console.error(`driver: BUG no_http_500 node=${node} ${method} ${path} status=${res.status} body=${text.slice(0, 200)}`);
+      sdk.always("no_http_500", false, {
+        node,
+        method,
+        path: path.slice(0, 120),
+        status: res.status,
+        body: text.slice(0, 180),
+      });
+      await sdk.flush();
+    } else if (check500 && res.status >= 200 && res.status < 300) {
+      sdk.always("no_http_500", true);
+    }
+    return { transportOk: true, status: res.status, text, json };
+  } catch (err) {
+    return { transportOk: false, status: 0, text: String(err).slice(0, 120), json: null };
+  }
+}
+
+async function loginAny(): Promise<boolean> {
+  for (const node of NODES) {
+    const res = await apiReq(
+      node,
+      "POST",
+      "/users/login",
+      { username: "iggy", password: "iggy" },
+      1200,
+      false,
+      false
+    );
+    if (res.transportOk && res.status === 200 && res.json && typeof res.json === "object") {
+      const obj = res.json as Record<string, unknown>;
+      const at = obj.access_token as Record<string, unknown> | string | undefined;
+      const tok =
+        typeof at === "string"
+          ? at
+          : at && typeof at === "object" && typeof at.token === "string"
+            ? at.token
+            : null;
+      if (tok) {
+        accessToken = tok;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function waitForClusterReady(): Promise<void> {
+  console.log(`driver: waiting for ${NODES.length} iggy nodes`);
+  for (let attempt = 1; attempt <= 300; attempt++) {
+    let pingOk = 0;
+    for (const node of NODES) {
+      const p = await apiReq(node, "GET", "/ping", undefined, 400, false, false);
+      if (p.transportOk && p.status >= 200 && p.status < 300) pingOk += 1;
+    }
+    if (pingOk === NODES.length && (await loginAny())) {
+      const meta = await apiReq(NODES[0], "GET", "/cluster/metadata", undefined, 800, true, false);
+      if (meta.transportOk && meta.status === 200) {
+        console.log(`driver: 3-node iggy cluster ready attempt=${attempt}`);
+        return;
+      }
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error("timed out waiting for 3-node iggy cluster");
+}
+
+async function createStreamChecked(name: string): Promise<void> {
+  for (let attempt = 1; attempt <= 40; attempt++) {
+    const s = await apiReq(NODES[0], "POST", "/streams", { name }, 2000, true, false);
+    if (s.transportOk && (s.status === 200 || s.status === 201 || s.status === 409)) return;
+    if (attempt === 40) throw new Error(`stream ${name} create failed: ${s.status} ${s.text.slice(0, 120)}`);
+    await Bun.sleep(150);
+  }
+}
+
+async function createTopicChecked(stream: string, spec: Record<string, unknown>): Promise<void> {
+  for (let attempt = 1; attempt <= 40; attempt++) {
+    const res = await apiReq(NODES[0], "POST", `/streams/${stream}/topics`, spec, 2000, true, false);
+    if (res.transportOk && (res.status === 200 || res.status === 201 || res.status === 409)) {
+      console.log(`driver: topic ${stream}/${String(spec.name)} created status=${res.status}`);
+      return;
+    }
+    if (attempt === 40) {
+      throw new Error(`topic ${stream}/${String(spec.name)} failed: ${res.status} ${res.text.slice(0, 180)}`);
+    }
+    await Bun.sleep(150);
+  }
+}
+
+await waitForClusterReady();
+await createStreamChecked(STREAM_NAME);
+await createStreamChecked(EPHEM_STREAM);
+
+await createTopicChecked(STREAM_NAME, {
+  name: TOPIC_WAL,
+  partitions_count: 1,
+  options: {
+    replication_factor: 3,
+    durability: "persisted",
+    consumer_offset_durability: "persisted",
+    segment_size: "1 MiB",
+    messages_required_to_save: 1024,
+    size_of_messages_required_to_save: "1 MiB",
+  },
+});
+
+await createTopicChecked(STREAM_NAME, {
+  name: TOPIC_SEGDEL,
+  partitions_count: 1,
+  options: {
+    replication_factor: 3,
+    durability: "persisted",
+    consumer_offset_durability: "persisted",
+    segment_size: "1 MiB",
+    messages_required_to_save: 2,
+    size_of_messages_required_to_save: "16 KiB",
+  },
+});
+
+await createTopicChecked(STREAM_NAME, {
+  name: TOPIC_AUTOCOMMIT,
+  partitions_count: 1,
+  options: {
+    replication_factor: 3,
+    durability: "persisted",
+    consumer_offset_durability: "persisted",
+    segment_size: "1 MiB",
+    messages_required_to_save: 4,
+  },
+});
+
+await createTopicChecked(EPHEM_STREAM, {
+  name: "t0",
+  partitions_count: 1,
+  options: {
+    replication_factor: 3,
+    durability: "persisted",
+    consumer_offset_durability: "persisted",
+    segment_size: "1 MiB",
+    messages_required_to_save: 2,
+  },
+});
+
+sdk.setupComplete();
+await sdk.flush();
+console.log("driver: setup_complete sent, starting abyss persisted-only Iggy 0.10.0 workload");
+
+interface MsgEnvelope {
+  tag: string;
+  topic: string;
+  seq: number;
+  padLen: number;
+  crc: string;
+}
+
+let msgSeq = 0;
+
+function buildMessage(topic: string, padLen: number): {
+  tag: string;
+  crc: string;
+  wireMsg: Record<string, unknown>;
+} {
+  msgSeq += 1;
+  const nonce = sdk.randomU32().toString(16).padStart(8, "0");
+  const tag = `m_${topic}_${msgSeq}_${nonce}`;
+  const ch = String.fromCharCode(65 + (msgSeq % 26));
+  const pad = ch.repeat(padLen);
+  // Hash header + first/last 64 chars of pad + padLen (fast even for 64 KiB payloads, still detects truncation/corruption!)
+  const sample = padLen <= 128 ? pad : `${pad.slice(0, 64)}:${pad.slice(-64)}`;
+  const crc = fnv1a32(`${tag}|${topic}|${msgSeq}|${padLen}|${sample}`);
+  const env = { tag, topic, seq: msgSeq, padLen, pad, crc };
+  const payloadB64 = Buffer.from(JSON.stringify(env), "utf8").toString("base64");
+  return {
+    tag,
+    crc,
+    wireMsg: {
+      id: 0,
+      payload: payloadB64,
+      user_headers: [
+        {
+          key: { kind: "string", value: Buffer.from("crc", "utf8").toString("base64") },
+          value: { kind: "string", value: Buffer.from(`h_${crc}`, "utf8").toString("base64") },
+        },
+      ],
+    },
+  };
+}
+
+interface PolledMessage {
+  header?: { offset?: number; id?: number };
+  offset?: number;
+  payload?: string;
+  user_headers?: Array<{
+    key?: { kind?: string; value?: string };
+    value?: { kind?: string; value?: string };
+  }>;
+}
+
+function extractOffset(m: PolledMessage): number {
+  if (m.header && typeof m.header.offset === "number") return m.header.offset;
+  if (typeof m.offset === "number") return m.offset;
+  return -1;
+}
+
+async function dumpDiag(reason: string, stream: string, topic: string): Promise<void> {
+  if (dumpedDiagCount >= 4) return;
+  dumpedDiagCount += 1;
+  for (const n of NODES) {
+    const meta = await apiReq(n, "GET", "/cluster/metadata", undefined, 400, true, false);
+    const topicInfo = await apiReq(n, "GET", `/streams/${stream}/topics/${topic}`, undefined, 400, true, false);
+    const tail = await apiReq(
+      n,
+      "GET",
+      `/streams/${stream}/topics/${topic}/messages?consumer_id=999&partition_id=0&kind=last&value=0&count=2&auto_commit=false`,
+      undefined,
+      400,
+      true,
+      false
+    );
+    console.error(`DIAG_META[${reason}] ${n} s=${meta.status} ${meta.text.slice(0, 140)}`);
+    console.error(`DIAG_TOPIC[${reason}] ${n} s=${topicInfo.status} ${topicInfo.text.slice(0, 140)}`);
+    console.error(`DIAG_TAIL[${reason}] ${n} s=${tail.status} ${tail.text.slice(0, 140)}`);
+  }
+}
+
+// 1. Persisted WAL durability & immutability (TOPIC_WAL & TOPIC_AUTOCOMMIT)
+const walAcked = new Map<string, string>(); // tag -> sentOnNode
+const walObsTagByOff = new Map<number, string>();
+const walObsOffByTag = new Map<string, number>();
+
+const acAcked = new Map<string, string>(); // TOPIC_AUTOCOMMIT
+const acObsTagByOff = new Map<number, string>();
+const acObsOffByTag = new Map<string, number>();
+
+// 2. Segment deletion tracker (TOPIC_SEGDEL)
+let segDelBusy = false;
+let segDelSentBytes = 0;
+let segDelCount = 0;
+let segDelObservedTagByOff = new Map<number, string>();
+// Messages acked AFTER the most recent segment deletion (must NEVER vanish unless deleted by a later segdel!)
+let segDelPostTags = new Set<string>();
+
+// 3. Auto-commit consumer offset tracker (TOPIC_AUTOCOMMIT)
+let autoCommitBusy = false;
+const AUTO_COMMIT_CID = 500;
+let autoCommitNextReadOff = 0;
+let autoCommitAckedStored = -1;
+
+// 4. Delete consumer offset resurrection tracker (TOPIC_WAL)
+let delOffBusy = false;
+let delOffNextCid = 600;
+let delOffCurrentCid = 0;
+let delOffState: "none" | "stored" | "deleted" = "none";
+let delOffExpectedVal = -1;
+const deletedOffsetCids = new Set<number>(); // CIDs whose DELETE /consumer-offsets returned 2xx -> must stay 404!
+
+// 5. Ephemeral stream delete & recreate tracker
+let ephemBusy = false;
+const ephemStaleTags = new Set<string>();
+const ephemCurrentTags = new Set<string>();
+
+// 6. Users lifecycle tracker (create -> verify -> delete -> no resurrect on leader/same node after crash)
+let userBusy = false;
+let userSeq = 0;
+interface TrackedUser {
+  id: number;
+  username: string;
+  password: string;
+  deletedOnNode?: string;
+}
+const activeUsers = new Map<string, TrackedUser>();
+const deletedUsers = new Map<string, TrackedUser>();
+
+// 7. /metadata/changes immutability tracker
+const seenMetaOps = new Map<number, string>(); // op -> canonical JSON fingerprint
+
+async function opSendWalOrAc(): Promise<void> {
+  const isWal = sdk.randomInt(2) === 0;
+  const topic = isWal ? TOPIC_WAL : TOPIC_AUTOCOMMIT;
+  const batchSize = 1 + sdk.randomInt(2);
+  const built = [];
+  for (let i = 0; i < batchSize; i++) {
+    built.push(buildMessage(topic, 128 + sdk.randomInt(256)));
+  }
+  const node = sdk.randomChoice(NODES);
+  const res = await apiReq(
+    node,
+    "POST",
+    `/streams/${STREAM_NAME}/topics/${topic}/messages`,
+    {
+      partitioning: { kind: "partition_id", value: encodeU32LEBase64(0) },
+      messages: built.map((b) => b.wireMsg),
+    },
+    1200
+  );
+  if (res.transportOk && res.status === 401) {
+    await loginAny();
+    return;
+  }
+  if (res.transportOk && res.status >= 200 && res.status < 300) {
+    const map = isWal ? walAcked : acAcked;
+    for (const b of built) map.set(b.tag, node);
+    sdk.reachable(`send_ok_${topic}`);
+    sdk.explore(`acked_${topic}`, String(Math.min(25, Math.floor(map.size / 2))));
+  }
+}
+
+async function auditSimpleTopic(workerId: number, topic: string): Promise<void> {
+  const expectedMap = new Map((topic === TOPIC_WAL ? walAcked : acAcked).entries());
+  const offToTag = topic === TOPIC_WAL ? walObsTagByOff : acObsTagByOff;
+  const tagToOff = topic === TOPIC_WAL ? walObsOffByTag : acObsOffByTag;
+  const node = sdk.randomChoice(NODES);
+
+  let nextOffset = 0;
+  const seenTags = new Map<string, number>();
+  let curOff = -1;
+  for (let page = 0; page < 30; page++) {
+    const res = await apiReq(
+      node,
+      "GET",
+      `/streams/${STREAM_NAME}/topics/${topic}/messages?consumer_id=900&partition_id=0&kind=offset&value=${nextOffset}&count=50&auto_commit=false`,
+      undefined,
+      1200
+    );
+    if (res.transportOk && res.status === 401) {
+      await loginAny();
+      return;
+    }
+    if (!res.transportOk || res.status !== 200 || !res.json || typeof res.json !== "object") return;
+    const body = res.json as { current_offset?: number; messages?: PolledMessage[] };
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    if (typeof body.current_offset === "number") curOff = body.current_offset;
+
+    for (const m of msgs) {
+      const off = extractOffset(m);
+      if (off !== nextOffset) {
+        console.error(`driver[w${workerId}]: BUG persisted_offset_contiguous node=${node} topic=${topic} exp=${nextOffset} got=${off}`);
+        await dumpDiag(`off_${topic}`, STREAM_NAME, topic);
+        sdk.always("persisted_offset_contiguous", false, { node, topic, expectedOff: nextOffset, gotOff: off });
+        await sdk.flush();
+        return;
+      }
+      nextOffset += 1;
+
+      let env: (MsgEnvelope & { pad: string }) | null = null;
+      let errMsg: string | null = null;
+      try {
+        env = JSON.parse(Buffer.from(String(m.payload ?? ""), "base64").toString("utf8"));
+        const sample = env!.padLen <= 128 ? env!.pad : `${env!.pad.slice(0, 64)}:${env!.pad.slice(-64)}`;
+        const expCrc = fnv1a32(`${env!.tag}|${env!.topic}|${env!.seq}|${env!.padLen}|${sample}`);
+        if (env!.crc !== expCrc || env!.pad.length !== env!.padLen || env!.topic !== topic) {
+          errMsg = `crc_or_len_mismatch`;
+        }
+      } catch (e) {
+        errMsg = `decode_${String(e).slice(0, 40)}`;
+      }
+      if (errMsg) {
+        console.error(`driver[w${workerId}]: BUG payload_integrity node=${node} topic=${topic} off=${off} err=${errMsg}`);
+        await dumpDiag(`crc_${topic}`, STREAM_NAME, topic);
+        sdk.always("payload_integrity", false, { node, topic, off, err: errMsg });
+        await sdk.flush();
+        return;
+      }
+      sdk.always("payload_integrity", true);
+
+      const tag = env!.tag;
+      if (seenTags.has(tag)) {
+        sdk.always("no_duplicate_msgs", false, { node, topic, tag, off1: seenTags.get(tag), off2: off });
+        await sdk.flush();
+        return;
+      }
+      seenTags.set(tag, off);
+
+      const prevOff = tagToOff.get(tag);
+      const prevTag = offToTag.get(off);
+      if ((prevOff !== undefined && prevOff !== off) || (prevTag !== undefined && prevTag !== tag)) {
+        console.error(`driver[w${workerId}]: BUG persisted_log_immutable node=${node} topic=${topic} off=${off} tag=${tag} prevTag=${prevTag}`);
+        await dumpDiag(`immut_${topic}`, STREAM_NAME, topic);
+        sdk.always("persisted_log_immutable", false, { node, topic, off, tag, prevOff: prevOff ?? -1, prevTag: prevTag ?? "" });
+        await sdk.flush();
+        return;
+      }
+      tagToOff.set(tag, off);
+      offToTag.set(off, tag);
+    }
+    if (msgs.length < 50) break;
+  }
+
+  if (seenTags.size > 0) {
+    sdk.always("persisted_offset_contiguous", true);
+    sdk.always("no_duplicate_msgs", true);
+    sdk.always("persisted_log_immutable", true);
+  }
+
+  if (expectedMap.size > 0) {
+    const missing: string[] = [];
+    for (const t of expectedMap.keys()) {
+      if (!seenTags.has(t)) {
+        missing.push(t);
+        if (missing.length >= 3) break;
+      }
+    }
+    if (missing.length > 0) {
+      console.error(`driver[w${workerId}]: BUG persisted_messages_durable node=${node} topic=${topic} missing=${missing.join(",")} exp=${expectedMap.size} seen=${seenTags.size} curOff=${curOff}`);
+      await dumpDiag(`lost_${topic}`, STREAM_NAME, topic);
+      sdk.always("persisted_messages_durable", false, {
+        node,
+        topic,
+        missing: missing.join(","),
+        expected: expectedMap.size,
+        seen: seenTags.size,
+        curOff,
+        sentOn: expectedMap.get(missing[0]) ?? "?",
+      });
+      await sdk.flush();
+    } else {
+      sdk.always("persisted_messages_durable", true);
+    }
+  }
+}
+
+async function opSegDelCycle(workerId: number): Promise<void> {
+  if (segDelBusy) return;
+  segDelBusy = true;
+  try {
+    const node = sdk.randomChoice(NODES);
+    const pick = sdk.randomInt(5);
+    if (pick <= 2) {
+      // Send 4 * 64 KiB = ~256 KiB -> rotates a 1 MiB segment every ~4 sends!
+      const built = [];
+      for (let i = 0; i < 4; i++) built.push(buildMessage(TOPIC_SEGDEL, 65536));
+      const res = await apiReq(
+        node,
+        "POST",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_SEGDEL}/messages`,
+        {
+          partitioning: { kind: "partition_id", value: encodeU32LEBase64(0) },
+          messages: built.map((b) => b.wireMsg),
+        },
+        1500
+      );
+      if (res.transportOk && res.status >= 200 && res.status < 300) {
+        segDelSentBytes += 4 * 65536;
+        for (const b of built) segDelPostTags.add(b.tag);
+        sdk.reachable("segdel_send_ok");
+      }
+    } else if (pick === 3 && segDelSentBytes >= 1_200_000) {
+      // Delete 1 oldest sealed segment via DELETE /streams/{s}/topics/{t}/partitions/0?segments_count=1
+      const res = await apiReq(
+        node,
+        "DELETE",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_SEGDEL}/partitions/0?segments_count=1`,
+        undefined,
+        1500
+      );
+      if (res.transportOk && res.status >= 200 && res.status < 300) {
+        segDelCount += 1;
+        segDelSentBytes = Math.max(0, segDelSentBytes - 1_000_000);
+        // Any message written BEFORE this delete might have been in the deleted segment; clear post-delete expectation
+        segDelPostTags.clear();
+        sdk.reachable("segdel_deleted_ok");
+        sdk.explore("segdel_count", String(Math.min(10, segDelCount)));
+      }
+    } else {
+      // Audit tail of TOPIC_SEGDEL using kind=last (doesn't transfer megabytes of old segments!)
+      const res = await apiReq(
+        node,
+        "GET",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_SEGDEL}/messages?consumer_id=910&partition_id=0&kind=last&value=0&count=12&auto_commit=false`,
+        undefined,
+        1500
+      );
+      if (res.transportOk && res.status === 200 && res.json && typeof res.json === "object") {
+        const msgs = Array.isArray((res.json as Record<string, unknown>).messages)
+          ? ((res.json as Record<string, unknown>).messages as PolledMessage[])
+          : [];
+        let prevOff = -1;
+        const seenTags = new Set<string>();
+        for (const m of msgs) {
+          const off = extractOffset(m);
+          if (prevOff >= 0 && off !== prevOff + 1) {
+            console.error(`driver[w${workerId}]: BUG segdel_tail_contiguous node=${node} prevOff=${prevOff} got=${off}`);
+            await dumpDiag("segdel_off", STREAM_NAME, TOPIC_SEGDEL);
+            sdk.always("segdel_tail_contiguous", false, { node, prevOff, got: off });
+            await sdk.flush();
+            return;
+          }
+          prevOff = off;
+          try {
+            const env = JSON.parse(Buffer.from(String(m.payload ?? ""), "base64").toString("utf8")) as MsgEnvelope & { pad: string };
+            const sample = `${env.pad.slice(0, 64)}:${env.pad.slice(-64)}`;
+            const expCrc = fnv1a32(`${env.tag}|${env.topic}|${env.seq}|${env.padLen}|${sample}`);
+            if (env.crc !== expCrc || env.pad.length !== env.padLen) {
+              sdk.always("payload_integrity", false, { node, topic: TOPIC_SEGDEL, off, err: "segdel_crc" });
+              await sdk.flush();
+              return;
+            }
+            seenTags.add(env.tag);
+            const prevTag = segDelObservedTagByOff.get(off);
+            if (prevTag !== undefined && prevTag !== env.tag) {
+              console.error(`driver[w${workerId}]: BUG segdel_log_immutable node=${node} off=${off} tag=${env.tag} prevTag=${prevTag}`);
+              await dumpDiag("segdel_immut", STREAM_NAME, TOPIC_SEGDEL);
+              sdk.always("segdel_log_immutable", false, { node, off, tag: env.tag, prevTag });
+              await sdk.flush();
+              return;
+            }
+            segDelObservedTagByOff.set(off, env.tag);
+          } catch (e) {
+            sdk.always("payload_integrity", false, { node, topic: TOPIC_SEGDEL, off, err: String(e).slice(0, 60) });
+            await sdk.flush();
+            return;
+          }
+        }
+        if (msgs.length > 0) {
+          sdk.always("segdel_tail_contiguous", true);
+          sdk.always("segdel_log_immutable", true);
+        }
+        // If we have <= 12 post-delete messages acked, ALL of them must be present in the last 12!
+        if (segDelPostTags.size > 0 && segDelPostTags.size <= 12) {
+          for (const t of segDelPostTags) {
+            if (!seenTags.has(t)) {
+              console.error(`driver[w${workerId}]: BUG segdel_tail_durable node=${node} missing=${t} postCount=${segDelPostTags.size} tailCount=${msgs.length}`);
+              await dumpDiag("segdel_lost", STREAM_NAME, TOPIC_SEGDEL);
+              sdk.always("segdel_tail_durable", false, { node, missing: t, postCount: segDelPostTags.size, tailCount: msgs.length });
+              await sdk.flush();
+              return;
+            }
+          }
+          sdk.always("segdel_tail_durable", true);
+        }
+      }
+    }
+  } finally {
+    segDelBusy = false;
+  }
+}
+
+async function opAutoCommitCycle(workerId: number): Promise<void> {
+  if (autoCommitBusy) return;
+  autoCommitBusy = true;
+  try {
+    const node = sdk.randomChoice(NODES);
+    if (sdk.randomInt(2) === 0 && acAcked.size > autoCommitNextReadOff) {
+      const res = await apiReq(
+        node,
+        "GET",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_AUTOCOMMIT}/messages?consumer_id=${AUTO_COMMIT_CID}&partition_id=0&kind=offset&value=${autoCommitNextReadOff}&count=2&auto_commit=true`,
+        undefined,
+        1200
+      );
+      if (res.transportOk && res.status === 200 && res.json && typeof res.json === "object") {
+        const msgs = Array.isArray((res.json as Record<string, unknown>).messages)
+          ? ((res.json as Record<string, unknown>).messages as PolledMessage[])
+          : [];
+        if (msgs.length > 0) {
+          const maxOff = extractOffset(msgs[msgs.length - 1]);
+          if (maxOff >= autoCommitNextReadOff) {
+            autoCommitNextReadOff = maxOff + 1;
+            if (maxOff > autoCommitAckedStored) {
+              autoCommitAckedStored = maxOff;
+              sdk.reachable("auto_commit_ok");
+              sdk.explore("auto_commit_off", String(Math.min(20, autoCommitAckedStored)));
+            }
+          }
+        }
+      }
+    } else if (autoCommitAckedStored >= 0) {
+      const res = await apiReq(
+        node,
+        "GET",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_AUTOCOMMIT}/consumer-offsets?consumer_id=${AUTO_COMMIT_CID}&partition_id=0`,
+        undefined,
+        1000
+      );
+      if (!res.transportOk) return;
+      if (res.status === 404) {
+        console.error(`driver[w${workerId}]: BUG auto_commit_durable node=${node} exp>=${autoCommitAckedStored} got=404`);
+        await dumpDiag("ac_404", STREAM_NAME, TOPIC_AUTOCOMMIT);
+        sdk.always("auto_commit_durable", false, { node, expectedMin: autoCommitAckedStored, got: -1 });
+        await sdk.flush();
+      } else if (res.status === 200 && res.json && typeof res.json === "object") {
+        const stored = Number((res.json as Record<string, unknown>).stored_offset ?? -1);
+        if (!Number.isFinite(stored) || stored < autoCommitAckedStored) {
+          console.error(`driver[w${workerId}]: BUG auto_commit_durable node=${node} exp>=${autoCommitAckedStored} got=${stored}`);
+          await dumpDiag("ac_roll", STREAM_NAME, TOPIC_AUTOCOMMIT);
+          sdk.always("auto_commit_durable", false, { node, expectedMin: autoCommitAckedStored, got: stored });
+          await sdk.flush();
+        } else {
+          sdk.always("auto_commit_durable", true);
+        }
+      }
+    }
+  } finally {
+    autoCommitBusy = false;
+  }
+}
+
+async function opDeleteConsumerOffsetCycle(workerId: number): Promise<void> {
+  if (delOffBusy) return;
+  delOffBusy = true;
+  try {
+    const node = sdk.randomChoice(NODES);
+    if (delOffState === "none") {
+      const cid = delOffNextCid++;
+      const val = 10 + sdk.randomInt(50);
+      const res = await apiReq(
+        node,
+        "PUT",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_WAL}/consumer-offsets`,
+        { consumer_id: cid, partition_id: 0, offset: val },
+        1000
+      );
+      if (res.transportOk && res.status >= 200 && res.status < 300) {
+        delOffCurrentCid = cid;
+        delOffExpectedVal = val;
+        delOffState = "stored";
+        sdk.reachable("deloff_stored");
+      }
+    } else if (delOffState === "stored") {
+      if (sdk.randomInt(2) === 0) {
+        // Verify stored offset first
+        const res = await apiReq(
+          node,
+          "GET",
+          `/streams/${STREAM_NAME}/topics/${TOPIC_WAL}/consumer-offsets?consumer_id=${delOffCurrentCid}&partition_id=0`,
+          undefined,
+          1000
+        );
+        if (res.transportOk && res.status === 404) {
+          console.error(`driver[w${workerId}]: BUG persisted_offset_durable node=${node} cid=${delOffCurrentCid} exp=${delOffExpectedVal} got=404`);
+          sdk.always("persisted_offset_durable", false, { node, cid: delOffCurrentCid, expected: delOffExpectedVal, got: -1 });
+          await sdk.flush();
+        } else if (res.transportOk && res.status === 200 && res.json && typeof res.json === "object") {
+          const got = Number((res.json as Record<string, unknown>).stored_offset ?? -1);
+          if (got !== delOffExpectedVal) {
+            sdk.always("persisted_offset_durable", false, { node, cid: delOffCurrentCid, expected: delOffExpectedVal, got });
+            await sdk.flush();
+          } else {
+            sdk.always("persisted_offset_durable", true);
+          }
+        }
+      } else {
+        // Delete the consumer offset!
+        const res = await apiReq(
+          node,
+          "DELETE",
+          `/streams/${STREAM_NAME}/topics/${TOPIC_WAL}/consumer-offsets/${delOffCurrentCid}?partition_id=0`,
+          undefined,
+          1000
+        );
+        if (res.transportOk && res.status >= 200 && res.status < 300) {
+          deletedOffsetCids.add(delOffCurrentCid);
+          delOffState = "none";
+          sdk.reachable("deloff_deleted");
+        }
+      }
+    }
+
+    // Periodically check a previously deleted consumer offset NEVER resurrects!
+    if (deletedOffsetCids.size > 0 && sdk.randomInt(2) === 0) {
+      const deadCid = sdk.randomChoice(Array.from(deletedOffsetCids));
+      const chk = await apiReq(
+        node,
+        "GET",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_WAL}/consumer-offsets?consumer_id=${deadCid}&partition_id=0`,
+        undefined,
+        1000
+      );
+      if (chk.transportOk && chk.status === 200) {
+        console.error(`driver[w${workerId}]: BUG deleted_offset_no_resurrect node=${node} cid=${deadCid} body=${chk.text.slice(0, 120)}`);
+        sdk.always("deleted_offset_no_resurrect", false, { node, cid: deadCid, body: chk.text.slice(0, 120) });
+        await sdk.flush();
+      } else if (chk.transportOk && chk.status === 404) {
+        sdk.always("deleted_offset_no_resurrect", true);
+      }
+    }
+  } finally {
+    delOffBusy = false;
+  }
+}
+
+async function opEphemStreamCycle(workerId: number): Promise<void> {
+  if (ephemBusy) return;
+  ephemBusy = true;
+  try {
+    const node = sdk.randomChoice(NODES);
+    const pick = sdk.randomInt(4);
+    if (pick <= 1) {
+      const b = buildMessage("ephem", 512);
+      const res = await apiReq(
+        node,
+        "POST",
+        `/streams/${EPHEM_STREAM}/topics/t0/messages`,
+        {
+          partitioning: { kind: "partition_id", value: encodeU32LEBase64(0) },
+          messages: [b.wireMsg],
+        },
+        1200
+      );
+      if (res.transportOk && res.status >= 200 && res.status < 300) {
+        ephemCurrentTags.add(b.tag);
+        sdk.reachable("ephem_send_ok");
+      }
+    } else if (pick === 2) {
+      const del = await apiReq(node, "DELETE", `/streams/${EPHEM_STREAM}`, undefined, 1500);
+      if (del.transportOk && (del.status === 200 || del.status === 204 || del.status === 404)) {
+        for (const t of ephemCurrentTags) ephemStaleTags.add(t);
+        ephemCurrentTags.clear();
+        const cr = await apiReq(node, "POST", "/streams", { name: EPHEM_STREAM }, 1500);
+        if (cr.transportOk && (cr.status === 200 || cr.status === 201 || cr.status === 409)) {
+          const ct = await apiReq(
+            node,
+            "POST",
+            `/streams/${EPHEM_STREAM}/topics`,
+            {
+              name: "t0",
+              partitions_count: 1,
+              options: {
+                replication_factor: 3,
+                durability: "persisted",
+                consumer_offset_durability: "persisted",
+                segment_size: "1 MiB",
+                messages_required_to_save: 2,
+              },
+            },
+            1500
+          );
+          if (ct.transportOk && (ct.status === 200 || ct.status === 201)) {
+            sdk.reachable("ephem_stream_recreated");
+          }
+        }
+      }
+    } else {
+      const poll = await apiReq(
+        node,
+        "GET",
+        `/streams/${EPHEM_STREAM}/topics/t0/messages?consumer_id=955&partition_id=0&kind=offset&value=0&count=30&auto_commit=false`,
+        undefined,
+        1200
+      );
+      if (poll.transportOk && poll.status === 200 && poll.json && typeof poll.json === "object") {
+        const msgs = Array.isArray((poll.json as Record<string, unknown>).messages)
+          ? ((poll.json as Record<string, unknown>).messages as PolledMessage[])
+          : [];
+        for (const m of msgs) {
+          try {
+            const env = JSON.parse(Buffer.from(String(m.payload ?? ""), "base64").toString("utf8")) as MsgEnvelope;
+            if (ephemStaleTags.has(env.tag)) {
+              console.error(`driver[w${workerId}]: BUG stream_recreate_isolation node=${node} leakedTag=${env.tag}`);
+              await dumpDiag("stream_leak", EPHEM_STREAM, "t0");
+              sdk.always("stream_recreate_isolation", false, { node, leakedTag: env.tag });
+              await sdk.flush();
+              return;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        sdk.always("stream_recreate_isolation", true);
+      }
+    }
+  } finally {
+    ephemBusy = false;
+  }
+}
+
+async function opUserLifecycle(workerId: number): Promise<void> {
+  if (userBusy) return;
+  userBusy = true;
+  try {
+    const node = sdk.randomChoice(NODES);
+    const pick = sdk.randomInt(4);
+    if (pick === 0 && activeUsers.size < 4) {
+      userSeq += 1;
+      const username = `u_${userSeq}_${sdk.randomU32().toString(16).slice(0, 4)}`;
+      const password = `pw_${userSeq}_secret`;
+      const res = await apiReq(
+        node,
+        "POST",
+        "/users",
+        { username, password, status: "active", permissions: null },
+        1200
+      );
+      if (res.transportOk && (res.status === 200 || res.status === 201) && res.json && typeof res.json === "object") {
+        const id = Number((res.json as Record<string, unknown>).id ?? -1);
+        if (id > 0) {
+          activeUsers.set(username, { id, username, password });
+          sdk.reachable("user_created");
+        }
+      }
+    } else if (pick === 1 && activeUsers.size > 0) {
+      const u = sdk.randomChoice(Array.from(activeUsers.values()));
+      // Check user durability against the metadata leader (any node that claims role=leader) to avoid transient async follower lag
+      const meta = await apiReq(node, "GET", "/cluster/metadata", undefined, 800);
+      let checkNode = node;
+      if (meta.transportOk && meta.status === 200 && meta.json && typeof meta.json === "object") {
+        const nodesArr = (meta.json as Record<string, unknown>).nodes;
+        if (Array.isArray(nodesArr)) {
+          const ldr = (nodesArr as Array<Record<string, unknown>>).find((x) => x.role === "leader");
+          if (ldr && typeof ldr.ip === "string") checkNode = `http://${ldr.ip}:3000`;
+        }
+      }
+      const list = await apiReq(checkNode, "GET", "/users", undefined, 1000);
+      if (list.transportOk && list.status === 200 && Array.isArray(list.json)) {
+        const found = (list.json as Array<Record<string, unknown>>).some((x) => x.username === u.username);
+        if (!found) {
+          console.error(`driver[w${workerId}]: BUG user_durable node=${checkNode} missingUser=${u.username} id=${u.id}`);
+          sdk.always("user_durable", false, { node: checkNode, username: u.username, id: u.id });
+          await sdk.flush();
+          return;
+        }
+        sdk.always("user_durable", true);
+      }
+    } else if (pick === 2 && activeUsers.size > 0) {
+      const u = sdk.randomChoice(Array.from(activeUsers.values()));
+      const del = await apiReq(node, "DELETE", `/users/${u.id}`, undefined, 1200);
+      if (del.transportOk && (del.status === 200 || del.status === 204)) {
+        activeUsers.delete(u.username);
+        u.deletedOnNode = node;
+        deletedUsers.set(u.username, u);
+        sdk.reachable("user_deleted");
+      }
+    } else if (deletedUsers.size > 0) {
+      const u = sdk.randomChoice(Array.from(deletedUsers.values()));
+      // Check deleted user does NOT resurrect on the leader!
+      const meta = await apiReq(node, "GET", "/cluster/metadata", undefined, 800);
+      let checkNode = u.deletedOnNode ?? node;
+      if (meta.transportOk && meta.status === 200 && meta.json && typeof meta.json === "object") {
+        const nodesArr = (meta.json as Record<string, unknown>).nodes;
+        if (Array.isArray(nodesArr)) {
+          const ldr = (nodesArr as Array<Record<string, unknown>>).find((x) => x.role === "leader");
+          if (ldr && typeof ldr.ip === "string") checkNode = `http://${ldr.ip}:3000`;
+        }
+      }
+      const login = await apiReq(
+        checkNode,
+        "POST",
+        "/users/login",
+        { username: u.username, password: u.password },
+        1000,
+        false
+      );
+      if (login.transportOk && login.status === 200) {
+        console.error(`driver[w${workerId}]: BUG deleted_user_resurrected_on_leader node=${checkNode} user=${u.username} id=${u.id}`);
+        sdk.always("deleted_user_resurrected_on_leader", false, { node: checkNode, username: u.username, id: u.id });
+        await sdk.flush();
+      } else if (login.transportOk && (login.status === 401 || login.status === 404 || login.status === 400)) {
+        sdk.always("deleted_user_resurrected_on_leader", true);
+      }
+    }
+  } finally {
+    userBusy = false;
+  }
+}
+
+async function opAuditMetadataChanges(workerId: number): Promise<void> {
+  const node = sdk.randomChoice(NODES);
+  const res = await apiReq(node, "GET", "/metadata/changes?from=earliest&limit=100", undefined, 1200);
+  if (res.transportOk && res.status === 401) {
+    await loginAny();
+    return;
+  }
+  if (!res.transportOk || res.status !== 200 || !res.json || typeof res.json !== "object") return;
+  const obj = res.json as Record<string, unknown>;
+  const items = Array.isArray(obj.changes)
+    ? (obj.changes as Array<Record<string, unknown>>)
+    : Array.isArray(obj.records)
+      ? (obj.records as Array<Record<string, unknown>>)
+      : Array.isArray(obj.items)
+        ? (obj.items as Array<Record<string, unknown>>)
+        : [];
+  if (items.length === 0) return;
+  sdk.reachable("metadata_changes_nonempty");
+
+  let prevOp = -1;
+  for (const it of items) {
+    const op = Number(it.op ?? it.metadata_op ?? it.sequence ?? -1);
+    if (!Number.isFinite(op) || op < 0) continue;
+    if (prevOp >= 0 && op <= prevOp) {
+      console.error(`driver[w${workerId}]: BUG metadata_changes_monotonic node=${node} prevOp=${prevOp} got=${op}`);
+      sdk.always("metadata_changes_monotonic", false, { node, prevOp, got: op });
+      await sdk.flush();
+      return;
+    }
+    prevOp = op;
+    // Canonical fingerprint of the operation (excluding any volatile timestamps if present)
+    const fp = JSON.stringify({
+      op,
+      kind: it.kind ?? it.type ?? it.operation ?? null,
+      group: it.group ?? null,
+      entity: it.entity ?? it.payload ?? it.data ?? null,
+    });
+    const prevFp = seenMetaOps.get(op);
+    if (prevFp !== undefined && prevFp !== fp) {
+      console.error(`driver[w${workerId}]: BUG metadata_changes_immutable node=${node} op=${op} prev=${prevFp.slice(0, 100)} got=${fp.slice(0, 100)}`);
+      sdk.always("metadata_changes_immutable", false, { node, op, prev: prevFp.slice(0, 100), got: fp.slice(0, 100) });
+      await sdk.flush();
+      return;
+    }
+    seenMetaOps.set(op, fp);
+  }
+  sdk.always("metadata_changes_monotonic", true);
+  sdk.always("metadata_changes_immutable", true);
+}
+
+type Action = () => Promise<void>;
+
+async function workerLoop(workerId: number): Promise<void> {
+  if (workerId > 1) await Bun.sleep(workerId * 15);
+  while (true) {
+    const actions: Action[] = [
+      () => opSendWalOrAc(),
+      () => opSendWalOrAc(),
+      () => opSegDelCycle(workerId),
+      () => opSegDelCycle(workerId),
+      () => opAutoCommitCycle(workerId),
+      () => opDeleteConsumerOffsetCycle(workerId),
+      () => opEphemStreamCycle(workerId),
+      () => opUserLifecycle(workerId),
+      () => opAuditMetadataChanges(workerId),
+      () => auditSimpleTopic(workerId, TOPIC_WAL),
+      () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT),
+    ];
+    const action = sdk.randomChoice(actions);
+    await action();
+    await Bun.sleep(6);
+  }
+}
+
+await Promise.all([workerLoop(1), workerLoop(2), workerLoop(3)]);

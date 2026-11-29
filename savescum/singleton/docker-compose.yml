@@ -1,0 +1,60 @@
+name: iggy-hunt-singleton
+
+services:
+  iggy0:
+    image: apache/iggy:latest
+    command: ["--with-default-root-credentials"]
+    environment:
+      IGGY_PATH: "/data/iggy"
+      IGGY_ROOT_USERNAME: "iggy"
+      IGGY_ROOT_PASSWORD: "iggy"
+      IGGY_CLUSTER_ENABLED: "false"
+      IGGY_SHARDING_CPU_ALLOCATION: "1"
+      IGGY_SHARDING_PIN_CORES: "false"
+      IGGY_MEMORY_POOL_ENABLED: "false"
+      IGGY_QUIC_ENABLED: "false"
+      IGGY_WEBSOCKET_ENABLED: "false"
+      IGGY_TELEMETRY_ENABLED: "false"
+      IGGY_LOGGING_FILE_ENABLED: "false"
+      IGGY_LOGGING_LEVEL: "info"
+      IGGY_ENCRYPTION_ENABLED: "true"
+      IGGY_ENCRYPTION_KEY: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+      IGGY_PARTITION_VALIDATE_CHECKSUM: "true"
+      IGGY_PARTITION_OFFSET_RESERVATION_LEASE: "8"
+      IGGY_PARTITION_WAL_GROUP_COMMIT_DELAY_MICROS: "500"
+      IGGY_METADATA_PREPARE_QUEUE_DEPTH: "16"
+      IGGY_METADATA_JOURNAL_SLOTS: "256"
+      IGGY_DATA_MAINTENANCE_MESSAGES_CLEANER_ENABLED: "true"
+      IGGY_DATA_MAINTENANCE_MESSAGES_INTERVAL: "1s"
+      IGGY_PERSONAL_ACCESS_TOKEN_CLEANER_ENABLED: "true"
+      IGGY_PERSONAL_ACCESS_TOKEN_CLEANER_INTERVAL: "1s"
+      IGGY_HEARTBEAT_INTERVAL: "10s"
+      IGGY_CONSUMER_GROUP_REBALANCING_TIMEOUT: "3s"
+      IGGY_CONSUMER_GROUP_HEARTBEAT_INTERVAL: "1s"
+      IGGY_HTTP_JWT_ENCODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_HTTP_JWT_DECODING_SECRET: "0123456789abcdef0123456789abcdef"
+      IGGY_TCP_ADDRESS: "0.0.0.0:8090"
+      IGGY_HTTP_ADDRESS: "0.0.0.0:3000"
+      IGGY_NODE_ADVERTISED_ADDRESS: "10.89.0.11"
+    volumes:
+      - iggy0_data:/data
+    ports:
+      - "8090:8090"
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      IGGY_TCP_HOST: "10.89.0.11"
+      IGGY_TCP_PORT: "8090"
+    depends_on:
+      iggy0:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+
+volumes:
+  iggy0_data: {}
