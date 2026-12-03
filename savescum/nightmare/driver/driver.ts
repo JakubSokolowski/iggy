@@ -610,9 +610,8 @@ async function setupAll(): Promise<void> {
     topicId: T_SCALE,
     consumer: { kind: 1, id: 702 },
     partitionId: 2,
-    pollingStrategy: PollingStrategy.First,
-    count: 4,
-    autocommit: false,
+    strategy: PollingStrategy.First,
+    options: { count: 4, maxWait: 0 },
   });
   const p2Cp = p2Poll.checkpoint();
   if (p2Cp) scaleActivePartCp.set(2, p2Cp);
@@ -981,9 +980,8 @@ async function trackConsumerGroups(): Promise<void> {
             topicId: T_CG,
             consumer: { kind: 2, id: cgFenceId },
             partitionId: null,
-            pollingStrategy: PollingStrategy.First,
-            count: 2,
-            autocommit: false,
+            strategy: PollingStrategy.First,
+            options: { count: 2, maxWait: 0 },
           });
           const cp = polled.checkpoint();
           if (cp) {
@@ -1263,9 +1261,8 @@ async function trackPartitionScaling(): Promise<void> {
           topicId: T_SCALE,
           consumer: { kind: 1, id: 702 },
           partitionId: hiPid,
-          pollingStrategy: PollingStrategy.First,
-          count: 16,
-          autocommit: false,
+          strategy: PollingStrategy.First,
+          options: { count: 16, maxWait: 0 },
         });
         const deadSet = scaleDeletedPartTags.get(hiPid);
         for (const m of polled.messages) {
