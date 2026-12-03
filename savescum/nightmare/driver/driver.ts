@@ -637,9 +637,13 @@ let cgMonoBusy = false;
 let cgMonoAcked = -1n;
 let cgMonoNext = 0n;
 let cgAutoBusy = false;
-const cgAutoAcked = new Map<number, bigint>(); // partitionId -> highest auto-committed offset
+let offDelBusy = false;
+let offDelSeq = 0;
+let offDelActiveCid: number | null = null;
+const deletedOffsetCids: number[] = [];
 
 let cgFenceBusy = false;
+let cgFenceAJoined = false;
 let cgFenceStage: "init" | "captured" | "left" = "init";
 let cgFenceCheckpoint: Checkpoint | null = null;
 
@@ -904,66 +908,99 @@ async function trackConsumerGroups(): Promise<void> {
   }
 
   if (action === "auto_commit") {
-    if (cgAutoBusy) return;
-    cgAutoBusy = true;
+    // 1. Exercise async auto-commit path (admit/merge/discard_queued_auto_commits) under faults
+    //    (Iggy docs explicitly state auto_commit does not wait for quorum commit before replying.)
+    if (!cgAutoBusy) {
+      cgAutoBusy = true;
+      try {
+        const polled = await cgAutoClient.message.poll({
+          streamId: STREAM,
+          topicId: T_CG,
+          consumer: { kind: 2, id: cgAutoId },
+          partitionId: null,
+          pollingStrategy: PollingStrategy.Next,
+          count: 2,
+          autocommit: true,
+        });
+        if (polled.messages.length > 0) {
+          sdk.reachable("cg_auto_commit_ok");
+        }
+      } catch (err) {
+        if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+          await cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId }).catch(() => {});
+        } else {
+          await handleTcpErr(cgAutoClient, "cg_auto_poll", err);
+        }
+      } finally {
+        cgAutoBusy = false;
+      }
+    }
+
+    // 2. Sync consumer-offset delete non-resurrection under power_loss/view changes
+    if (offDelBusy) return;
+    offDelBusy = true;
     try {
-      if (sdk.drawBool(0.55) || cgAutoAcked.size === 0) {
+      if (offDelActiveCid === null) {
+        const cid = 750 + ++offDelSeq;
         try {
-          const polled = await cgAutoClient.message.poll({
+          await tcpAdmin.offset.store({
             streamId: STREAM,
             topicId: T_CG,
-            consumer: { kind: 2, id: cgAutoId },
-            partitionId: null,
-            pollingStrategy: PollingStrategy.Next,
-            count: 2,
-            autocommit: true,
+            consumer: { kind: 1, id: cid },
+            partitionId: 0,
+            offset: BigInt(offDelSeq),
           });
-          if (polled.messages.length > 0) {
-            const maxOff = polled.messages[polled.messages.length - 1].headers.offset;
-            const prev = cgAutoAcked.get(polled.partitionId);
-            if (prev === undefined || maxOff > prev) {
-              cgAutoAcked.set(polled.partitionId, maxOff);
-              sdk.reachable("cg_auto_commit_ok");
-            }
-          }
+          offDelActiveCid = cid;
+          sdk.reachable("offset_del_stored");
         } catch (err) {
-          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
-            await cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId }).catch(() => {});
-          } else {
-            await handleTcpErr(cgAutoClient, "cg_auto_poll", err);
-          }
+          await handleTcpErr(tcpAdmin, "offset_del_store", err);
         }
       } else {
-        const pid = sdk.drawChoice(Array.from(cgAutoAcked.keys()));
-        const expMin = cgAutoAcked.get(pid)!;
+        const cid = offDelActiveCid;
+        // Clear BEFORE deleting so an uncertain delete never re-stores to this consumer ID
+        offDelActiveCid = null;
         try {
-          const got = await cgAutoClient.offset.get({
+          await tcpAdmin.offset.delete({
             streamId: STREAM,
             topicId: T_CG,
-            consumer: { kind: 2, id: cgAutoId },
-            partitionId: pid,
+            consumer: { kind: 1, id: cid },
+            partitionId: 0,
           });
-          if (got === null || got.storedOffset < expMin) {
+          deletedOffsetCids.push(cid);
+          if (deletedOffsetCids.length > 8) deletedOffsetCids.shift();
+          sdk.reachable("offset_deleted");
+        } catch (err) {
+          await handleTcpErr(tcpAdmin, "offset_del_delete", err);
+        }
+      }
+
+      if (deletedOffsetCids.length > 0) {
+        const deadCid = sdk.drawChoice(deletedOffsetCids);
+        try {
+          const got = await tcpAuditor.offset.get({
+            streamId: STREAM,
+            topicId: T_CG,
+            consumer: { kind: 1, id: deadCid },
+            partitionId: 0,
+          });
+          if (got !== null) {
             console.error(
-              `[nightmare] BUG cg_autocommit_durable cg=${cgAutoId} pid=${pid} exp>=${expMin} got=${got ? got.storedOffset : "null"}`
+              `[nightmare] BUG offset_delete_no_resurrect cid=${deadCid} leakedOff=${got.storedOffset}`
             );
-            sdk.always("cg_autocommit_durable", false, {
-              cgId: cgAutoId,
-              pid,
-              expectedMin: expMin.toString(),
-              got: got ? got.storedOffset.toString() : "null",
+            sdk.always("offset_delete_no_resurrect", false, {
+              cid: deadCid,
+              leakedOff: got.storedOffset.toString(),
             });
             await sdk.flush();
           } else {
-            sdk.always("cg_autocommit_durable", true);
-            sdk.reachable("cg_auto_get_ok");
+            sdk.always("offset_delete_no_resurrect", true);
           }
         } catch (err) {
-          await handleTcpErr(cgAutoClient, "cg_auto_get", err);
+          await handleTcpErr(tcpAuditor, "offset_del_audit", err);
         }
       }
     } finally {
-      cgAutoBusy = false;
+      offDelBusy = false;
     }
     return;
   }
@@ -974,27 +1011,45 @@ async function trackConsumerGroups(): Promise<void> {
     try {
       if (cgFenceStage === "init") {
         try {
-          await cgFenceA.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
+          if (!cgFenceAJoined) {
+            await cgFenceA.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
+            cgFenceAJoined = true;
+          }
+          // PollPartition overload requires an explicit partitionId (sole member cgFenceA owns all partitions including 0)
           const polled = await cgFenceA.message.poll({
             streamId: STREAM,
             topicId: T_CG,
             consumer: { kind: 2, id: cgFenceId },
-            partitionId: null,
+            partitionId: 0,
             strategy: PollingStrategy.First,
             options: { count: 2, maxWait: 0 },
           });
           const cp = polled.checkpoint();
           if (cp) {
+            // Also exercise explicit storePosition with a valid checkpoint before leaving
+            await cgFenceA.offset
+              .storePosition({
+                streamId: STREAM,
+                topicId: T_CG,
+                consumer: { kind: 2, id: cgFenceId },
+                checkpoint: cp,
+              })
+              .then(() => sdk.reachable("cg_store_position_ok"))
+              .catch(() => {});
             cgFenceCheckpoint = cp;
             cgFenceStage = "captured";
             sdk.reachable("cg_fence_captured");
           }
         } catch (err) {
+          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+            cgFenceAJoined = false;
+          }
           await handleTcpErr(cgFenceA, "cg_fence_init", err);
         }
       } else if (cgFenceStage === "captured") {
         try {
           await cgFenceA.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
+          cgFenceAJoined = false;
           await cgFenceB.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
           cgFenceStage = "left";
           sdk.reachable("cg_fence_left");
@@ -1328,9 +1383,28 @@ async function trackPartitionScaling(): Promise<void> {
         sdk.explore("scale_parts", String(scalePartCount));
       } catch (err) {
         await handleTcpErr(tcpAdmin, "partition_delete", err);
-        // Pessimistically assume the delete may have committed so a retry can never delete partition 0
-        scalePartCount = Math.max(2, scalePartCount - 1);
-        recordDeleted();
+        // Only mark tags/checkpoint stale if metadata leader confirms hiPid was actually deleted!
+        const checkLeader = await resolveMetadataLeader();
+        let confirmedDeleted = false;
+        if (checkLeader) {
+          const recheck = await apiReq(checkLeader, "GET", `/streams/${STREAM}/topics/${T_SCALE}`);
+          if (recheck.transportOk && recheck.status === 200 && recheck.json && typeof recheck.json === "object") {
+            const curCnt = Number((recheck.json as Record<string, unknown>).partitions_count ?? 0);
+            if (Number.isFinite(curCnt) && curCnt >= 1) {
+              scalePartCount = curCnt;
+              if (curCnt <= hiPid) confirmedDeleted = true;
+            }
+          }
+        }
+        if (confirmedDeleted) {
+          recordDeleted();
+          sdk.reachable("partition_deleted");
+        } else {
+          // Uncertain outcome: drop active tracking without claiming it was deleted, and guard scalePartCount
+          scalePartCount = Math.max(2, Math.min(scalePartCount, hiPid));
+          scaleActivePartTags.delete(hiPid);
+          scaleActivePartCp.delete(hiPid);
+        }
       }
       return;
     }
@@ -1703,6 +1777,62 @@ async function trackMixedProtocol(): Promise<void> {
     } catch (err) {
       await handleTcpErr(tcpAuditor, "timestamp_poll", err);
     }
+    // Exercise HTTP & TCP deferred polling under concurrent writes + clock jumps + faults
+    if (sdk.drawBool(0.5)) {
+      const defNode = sdk.drawChoice(HTTP_NODES);
+      const defRes = await apiReq(
+        defNode,
+        "GET",
+        `/streams/${STREAM}/topics/${T_MIXED}/messages/deferred?consumer_id=925&partition_id=${pid}&kind=last&value=0&count=4&auto_commit=false&wait_us=150000&min_count=1&request_timeout_us=2000000`
+      );
+      if (defRes.transportOk && defRes.status === 200 && defRes.json && typeof defRes.json === "object") {
+        const msgs = Array.isArray((defRes.json as Record<string, unknown>).messages)
+          ? ((defRes.json as Record<string, unknown>).messages as HttpPolledMessage[])
+          : [];
+        for (const m of msgs) {
+          const dec = decodePayload(Buffer.from(String(m.payload ?? ""), "base64"));
+          if (!dec.ok || dec.data.topic !== T_MIXED) {
+            sdk.always("mixed_payload_and_headers_intact", false, {
+              via: "http_deferred",
+              node: defNode,
+              pid,
+              off: extractHttpOffset(m),
+              reason: dec.ok ? "topic" : dec.reason,
+            });
+            await sdk.flush();
+            return;
+          }
+        }
+        sdk.reachable("deferred_http_poll_ok");
+      }
+    } else {
+      try {
+        const defPolled = await tcpAuditor.message.poll({
+          streamId: STREAM,
+          topicId: T_MIXED,
+          consumer: { kind: 1, id: 926 },
+          partitionId: pid,
+          strategy: PollingStrategy.Last,
+          options: { count: 4, maxWait: 150, minCount: 1 },
+        });
+        for (const m of defPolled.messages) {
+          const dec = decodePayload(m.payload);
+          if (!dec.ok || dec.data.topic !== T_MIXED) {
+            sdk.always("mixed_payload_and_headers_intact", false, {
+              via: "tcp_deferred",
+              pid,
+              off: m.headers.offset.toString(),
+              reason: dec.ok ? "topic" : dec.reason,
+            });
+            await sdk.flush();
+            return;
+          }
+        }
+        sdk.reachable("deferred_tcp_poll_ok");
+      } catch (err) {
+        await handleTcpErr(tcpAuditor, "deferred_tcp_poll", err);
+      }
+    }
   }
 }
 
@@ -1993,11 +2123,19 @@ const revokedPats: Array<{ name: string; token: string }> = [];
 
 let rotBusy = false;
 let rotSeq = 0;
-let rotUser: { id: number; username: string; oldPw: string; curPw: string; stage: "created" | "rotated" | "inactive" } | null = null;
+let rotUser: {
+  id: number;
+  username: string;
+  oldPw: string;
+  curPw: string;
+  stage: "created" | "rotated" | "deactivating" | "inactive";
+} | null = null;
 const deletedRotUsers: Array<{ id: number; username: string; pw: string }> = [];
 
 let rbacBusy = false;
-let dynRbacHasAccess = true;
+let dynRevSeq = 0;
+let dynRevCandidate: { id: number; username: string; pass: string } | null = null;
+const permanentlyRevokedUsers: Array<{ id: number; username: string; pass: string }> = [];
 
 async function trackAuthAndRbac(): Promise<void> {
   const action = sdk.drawWeighted([
@@ -2061,18 +2199,46 @@ async function trackAuthAndRbac(): Promise<void> {
     try {
       const leader = await resolveMetadataLeader();
       if (!leader) return;
-      if (dynRbacHasAccess) {
-        // Revoke permissions
-        const rev = await apiReq(leader, "PUT", `/users/${dynRbacUserId}/permissions`, { permissions: null });
+      if (!dynRevCandidate) {
+        // Mint a fresh user with read-only access to s_nightmare (will be PERMANENTLY revoked, never re-granted)
+        const seq = ++dynRevSeq;
+        const username = `u_rev_${seq}_${sdk.randomU32().toString(16).slice(0, 4)}`;
+        const pass = `rev_${seq}_pass`;
+        const cr = await apiReq(leader, "POST", "/users", {
+          username,
+          password: pass,
+          status: "active",
+          permissions: makeStreamReadOnlyPerms(nightmareStreamId),
+        });
+        if (cr.transportOk && cr.status === 401) {
+          await loginRootAny();
+          return;
+        }
+        if (cr.transportOk && (cr.status === 200 || cr.status === 201) && cr.json && typeof cr.json === "object") {
+          const id = Number((cr.json as Record<string, unknown>).id ?? 0);
+          if (id > 0) {
+            dynRevCandidate = { id, username, pass };
+            sdk.reachable("rbac_candidate_created");
+          }
+        }
+      } else {
+        const cand = dynRevCandidate;
+        // Revoke permissions permanently (never re-granted!)
+        const rev = await apiReq(leader, "PUT", `/users/${cand.id}/permissions`, { permissions: null });
         if (rev.transportOk && rev.status === 401) {
           await loginRootAny();
           return;
         }
         if (rev.transportOk && (rev.status === 200 || rev.status === 204)) {
-          dynRbacHasAccess = false;
+          dynRevCandidate = null;
+          permanentlyRevokedUsers.push(cand);
+          if (permanentlyRevokedUsers.length > 6) {
+            const oldest = permanentlyRevokedUsers.shift()!;
+            await apiReq(leader, "DELETE", `/users/${oldest.id}`).catch(() => {});
+          }
           sdk.reachable("rbac_revoked");
-          // Verify immediately on leader that a fresh login cannot poll s_nightmare!
-          const { token } = await loginHttp(leader, DYN_RBAC_USER, DYN_RBAC_PASS);
+          // Immediately verify on leader that a fresh login cannot poll s_nightmare!
+          const { token } = await loginHttp(leader, cand.username, cand.pass);
           if (token) {
             const poll = await apiReq(
               leader,
@@ -2082,38 +2248,51 @@ async function trackAuthAndRbac(): Promise<void> {
               { token }
             );
             if (poll.transportOk && poll.status >= 200 && poll.status < 300) {
-              console.error(`[nightmare] BUG rbac_revocation_enforced leader=${leader} status=${poll.status}`);
-              sdk.always("rbac_revocation_enforced", false, { leader, status: poll.status });
+              console.error(`[nightmare] BUG rbac_revocation_enforced leader=${leader} user=${cand.username} status=${poll.status}`);
+              sdk.always("rbac_revocation_enforced", false, {
+                node: leader,
+                user: cand.username,
+                id: cand.id,
+                status: poll.status,
+                phase: "immediate",
+              });
               await sdk.flush();
             } else if (poll.transportOk && (poll.status === 401 || poll.status === 403)) {
               sdk.always("rbac_revocation_enforced", true);
             }
           }
         }
-      } else {
-        // Re-check revoked state on leader, then restore permission
-        const { token } = await loginHttp(leader, DYN_RBAC_USER, DYN_RBAC_PASS);
+      }
+
+      // Periodically re-check a permanently-revoked user across ANY node after faults!
+      // (Default HTTP consistency awaits the metadata floor, so revocation MUST hold on every node.)
+      if (permanentlyRevokedUsers.length > 0) {
+        const targetUser = sdk.drawChoice(permanentlyRevokedUsers);
+        const checkNode = sdk.drawBool(0.5) ? leader : sdk.drawChoice(HTTP_NODES);
+        const { token } = await loginHttp(checkNode, targetUser.username, targetUser.pass);
         if (token) {
           const poll = await apiReq(
-            leader,
+            checkNode,
             "GET",
             `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=881&partition_id=0&kind=first&value=0&count=1&auto_commit=false`,
             undefined,
             { token }
           );
           if (poll.transportOk && poll.status >= 200 && poll.status < 300) {
-            sdk.always("rbac_revocation_enforced", false, { leader, status: poll.status, phase: "after_faults" });
+            console.error(
+              `[nightmare] BUG rbac_revocation_enforced node=${checkNode} user=${targetUser.username} phase=after_faults status=${poll.status}`
+            );
+            sdk.always("rbac_revocation_enforced", false, {
+              node: checkNode,
+              user: targetUser.username,
+              id: targetUser.id,
+              status: poll.status,
+              phase: "after_faults",
+            });
             await sdk.flush();
           } else if (poll.transportOk && (poll.status === 401 || poll.status === 403)) {
             sdk.always("rbac_revocation_enforced", true);
           }
-        }
-        const grant = await apiReq(leader, "PUT", `/users/${dynRbacUserId}/permissions`, {
-          permissions: makeStreamReadOnlyPerms(nightmareStreamId),
-        });
-        if (grant.transportOk && (grant.status === 200 || grant.status === 204)) {
-          dynRbacHasAccess = true;
-          sdk.reachable("rbac_regranted");
         }
       }
     } finally {
@@ -2129,15 +2308,16 @@ async function trackAuthAndRbac(): Promise<void> {
       const leader = await resolveMetadataLeader();
       if (!leader) return;
 
-      // Occasionally create a short-TTL PAT to exercise personal_access_token_cleaner under clock jumps
+      // Occasionally create a short-TTL PAT (3s = 3_000_000 us) to exercise personal_access_token_cleaner under clock jumps
       if (sdk.drawBool(0.25)) {
         const ttlName = `pat_ttl_${++patSeq}`;
-        await apiReq(leader, "POST", "/personal-access-tokens", { name: ttlName, expiry: "3s" });
+        await apiReq(leader, "POST", "/personal-access-tokens", { name: ttlName, expiry: 3_000_000 });
       }
 
       if (!activePat) {
         const name = `pat_perm_${++patSeq}`;
-        const cr = await apiReq(leader, "POST", "/personal-access-tokens", { name, expiry: "never_expire" });
+        // 1 hour in microseconds (IggyExpiry JSON expects u64 microseconds)
+        const cr = await apiReq(leader, "POST", "/personal-access-tokens", { name, expiry: 3_600_000_000 });
         if (cr.transportOk && cr.status === 401) {
           await loginRootAny();
           return;
@@ -2149,19 +2329,20 @@ async function trackAuthAndRbac(): Promise<void> {
             sdk.reachable("pat_created");
           }
         }
-      } else if (sdk.drawBool(0.5)) {
-        // Verify active non-expiring PAT still authenticates on leader
+      } else if (sdk.drawBool(0.55)) {
+        // Verify active long-lived PAT still authenticates on leader
+        const pat = activePat;
         const login = await apiReq(
           leader,
           "POST",
           "/personal-access-tokens/login",
-          { token: activePat.token },
+          { token: pat.token },
           { token: null }
         );
         if (login.transportOk) {
           if (login.status === 401 || login.status === 404) {
-            console.error(`[nightmare] BUG pat_durable leader=${leader} name=${activePat.name} status=${login.status}`);
-            sdk.always("pat_durable", false, { leader, name: activePat.name, status: login.status });
+            console.error(`[nightmare] BUG pat_durable leader=${leader} name=${pat.name} status=${login.status}`);
+            sdk.always("pat_durable", false, { leader, name: pat.name, status: login.status });
             await sdk.flush();
           } else if (login.status === 200) {
             sdk.always("pat_durable", true);
@@ -2169,12 +2350,13 @@ async function trackAuthAndRbac(): Promise<void> {
           }
         }
       } else {
-        // Revoke active PAT
-        const del = await apiReq(leader, "DELETE", `/personal-access-tokens/${activePat.name}`);
+        // Clear activePat BEFORE deleting so an uncertain delete can never cause a pat_durable false positive
+        const pat = activePat;
+        activePat = null;
+        const del = await apiReq(leader, "DELETE", `/personal-access-tokens/${pat.name}`);
         if (del.transportOk && (del.status === 200 || del.status === 204)) {
-          revokedPats.push(activePat);
+          revokedPats.push(pat);
           if (revokedPats.length > 8) revokedPats.shift();
-          activePat = null;
           sdk.reachable("pat_deleted");
         }
       }
@@ -2261,11 +2443,21 @@ async function trackAuthAndRbac(): Promise<void> {
             sdk.always("new_password_durable", true);
           }
         }
-        // Deactivate user
+        // Transition BEFORE sending deactivation so an uncertain deactivation can never cause a new_password_durable false positive
+        rotUser.stage = "deactivating";
         const deact = await apiReq(leader, "PUT", `/users/${rotUser.id}`, { status: "inactive" });
         if (deact.transportOk && (deact.status === 200 || deact.status === 204)) {
           rotUser.stage = "inactive";
           sdk.reachable("rot_user_deactivated");
+        }
+      } else if (rotUser.stage === "deactivating") {
+        // Uncertain deactivation earlier: delete and move on to a fresh user
+        const del = await apiReq(leader, "DELETE", `/users/${rotUser.id}`);
+        if (del.transportOk && (del.status === 200 || del.status === 204 || del.status === 404)) {
+          deletedRotUsers.push({ id: rotUser.id, username: rotUser.username, pw: rotUser.curPw });
+          if (deletedRotUsers.length > 6) deletedRotUsers.shift();
+          rotUser = null;
+          sdk.reachable("rot_user_deleted");
         }
       } else if (rotUser.stage === "inactive") {
         // Verify inactive user cannot log in on leader!
@@ -2416,13 +2608,11 @@ async function trackMetaAndEphem(): Promise<void> {
               } else if (badPoll.status === 401 || badPoll.status === 403) {
                 sdk.always("rbac_deleted_stream_grant_stripped", true);
                 sdk.reachable("ephem_grant_stripped_ok");
-                // Now re-grant on the new stream ID so the next delete/recreate tests stripping again!
-                const gr = await apiReq(leader, "PUT", `/users/${ephemRbacUserId}/permissions`, {
+                // Set ephemGrantActive BEFORE sending re-grant so an uncertain re-grant never causes a false positive!
+                ephemGrantActive = true;
+                await apiReq(leader, "PUT", `/users/${ephemRbacUserId}/permissions`, {
                   permissions: makeStreamReadOnlyPerms(ephemStreamId),
                 });
-                if (gr.transportOk && (gr.status === 200 || gr.status === 204)) {
-                  ephemGrantActive = true;
-                }
               }
             }
           }
