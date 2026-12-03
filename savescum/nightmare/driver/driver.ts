@@ -2122,7 +2122,7 @@ let ephemEpoch = 1;
 let ephemGrantActive = true; // u_ephem_rbac has grant on current s_ephem incarnation
 const ephemCurrentTags = new Set<string>();
 const ephemStaleTags = new Set<string>();
-const seenMetaOps = new Map<number, string>();
+const seenMetaOps = new Map<string, string>();
 
 async function trackMetaAndEphem(): Promise<void> {
   const action = sdk.drawWeighted([
@@ -2273,33 +2273,39 @@ async function trackMetaAndEphem(): Promise<void> {
     if (items.length === 0) return;
     sdk.reachable("metadata_changes_nonempty");
     let prevOp = -1;
+    let prevOrd = -1;
     for (const it of items) {
-      const op = Number(it.op ?? it.metadata_op ?? it.sequence ?? -1);
+      const op = Number(it.op ?? it.metadata_op ?? -1);
+      const ord = Number(it.ordinal ?? 0);
       if (!Number.isFinite(op) || op < 0) continue;
-      if (prevOp >= 0 && op <= prevOp) {
-        sdk.always("metadata_changes_monotonic", false, { node, prevOp, got: op });
+      if (prevOp >= 0 && (op < prevOp || (op === prevOp && ord <= prevOrd))) {
+        sdk.always("metadata_changes_monotonic", false, { node, prevOp, prevOrd, gotOp: op, gotOrd: ord });
         await sdk.flush();
         return;
       }
       prevOp = op;
+      prevOrd = ord;
+      const key = `${op}:${ord}`;
       const fp = JSON.stringify({
         op,
-        kind: it.kind ?? it.type ?? it.operation ?? null,
-        group: it.group ?? null,
-        entity: it.entity ?? it.payload ?? it.data ?? null,
+        ord,
+        checksum: it.checksum ?? null,
+        actor: it.actor_user_id ?? null,
+        change: it.change ?? it.kind ?? it.entity ?? null,
       });
-      const prevFp = seenMetaOps.get(op);
+      const prevFp = seenMetaOps.get(key);
       if (prevFp !== undefined && prevFp !== fp) {
         sdk.always("metadata_changes_immutable", false, {
           node,
           op,
-          prev: prevFp.slice(0, 100),
-          got: fp.slice(0, 100),
+          ord,
+          prev: prevFp.slice(0, 120),
+          got: fp.slice(0, 120),
         });
         await sdk.flush();
         return;
       }
-      seenMetaOps.set(op, fp);
+      seenMetaOps.set(key, fp);
     }
     sdk.always("metadata_changes_monotonic", true);
     sdk.always("metadata_changes_immutable", true);
