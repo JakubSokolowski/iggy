@@ -644,7 +644,8 @@ const deletedOffsetCids: number[] = [];
 
 let cgFenceBusy = false;
 let cgFenceAJoined = false;
-let cgFenceStage: "init" | "captured" | "left" = "init";
+let cgFenceBJoined = false;
+let cgFenceStage: "init" | "captured" | "left" | "handover" = "init";
 let cgFenceCheckpoint: Checkpoint | null = null;
 
 let cgEphemBusy = false;
@@ -1050,13 +1051,38 @@ async function trackConsumerGroups(): Promise<void> {
         try {
           await cgFenceA.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
           cgFenceAJoined = false;
-          await cgFenceB.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
           cgFenceStage = "left";
           sdk.reachable("cg_fence_left");
         } catch (err) {
           await handleTcpErr(cgFenceA, "cg_fence_leave", err);
         }
-      } else if (cgFenceStage === "left" && cgFenceCheckpoint) {
+      } else if (cgFenceStage === "left") {
+        // Wait for cgFenceB to join and actually poll partition 0, proving CompleteConsumerGroupRevocation finished
+        // and cgFenceB now owns partition 0 at a strictly higher owner_generation.
+        try {
+          if (!cgFenceBJoined) {
+            await cgFenceB.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
+            cgFenceBJoined = true;
+          }
+          const bPolled = await cgFenceB.message.poll({
+            streamId: STREAM,
+            topicId: T_CG,
+            consumer: { kind: 2, id: cgFenceId },
+            partitionId: 0,
+            strategy: PollingStrategy.First,
+            options: { count: 1, maxWait: 0 },
+          });
+          if (bPolled.messages.length > 0) {
+            cgFenceStage = "handover";
+            sdk.reachable("cg_fence_handover_ok");
+          }
+        } catch (err) {
+          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+            cgFenceBJoined = false;
+          }
+          await handleTcpErr(cgFenceB, "cg_fence_handover", err);
+        }
+      } else if (cgFenceStage === "handover" && cgFenceCheckpoint) {
         const staleCp = cgFenceCheckpoint;
         try {
           await cgFenceA.offset.storePosition({
@@ -1083,6 +1109,7 @@ async function trackConsumerGroups(): Promise<void> {
             cgFenceCheckpoint = null;
             cgFenceStage = "init";
             await cgFenceB.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
+            cgFenceBJoined = false;
           } else {
             await handleTcpErr(cgFenceA, "cg_fence_store", err);
           }
@@ -1841,6 +1868,7 @@ async function trackMixedProtocol(): Promise<void> {
 // ============================================================================
 const walAcked = new Map<string, bigint>();
 const walObsTagByOff = new Map<bigint, string>();
+let xferBusy = false;
 let xferMaxConf: bigint | null = null;
 const xferConf = new Map<bigint, string>();
 const xferObsTagByOff = new Map<bigint, string>();
@@ -1987,20 +2015,35 @@ async function trackWalAndXfer(): Promise<void> {
   }
 
   if (action === "xfer_burst") {
-    await sendXferBurst(3);
+    if (xferBusy) return;
+    xferBusy = true;
+    try {
+      await sendXferBurst(3);
+    } finally {
+      xferBusy = false;
+    }
     return;
   }
 
   if (action === "xfer_seg_del") {
+    if (xferBusy) return;
+    xferBusy = true;
     try {
       const t = await tcpAdmin.topic.get({ streamId: STREAM, topicId: T_XFER });
       const p0 = t?.partitions.find((p) => p.id === 0);
       if (p0 && p0.segmentsCount >= 2) {
+        // Reset xferMaxConf BEFORE deleting a sealed segment (the active segment may be empty, so the
+        // old xferMaxConf can legally live in the sealed segment we are about to delete).
+        xferMaxConf = null;
         await tcpAdmin.segment.delete({ streamId: STREAM, topicId: T_XFER, partitionId: 0, segmentsCount: 1 });
         sdk.reachable("xfer_seg_deleted");
+        // Write a fresh post-delete message into the active segment so xfer_tail_durable checks only active-segment tail.
+        await sendXferBurst(1);
       }
     } catch (err) {
       await handleTcpErr(tcpAdmin, "xfer_seg_del", err);
+    } finally {
+      xferBusy = false;
     }
     return;
   }
@@ -2060,6 +2103,8 @@ async function trackWalAndXfer(): Promise<void> {
   }
 
   if (action === "xfer_audit" && xferMaxConf !== null) {
+    if (xferBusy) return;
+    xferBusy = true;
     const target = xferMaxConf;
     const expTag = xferConf.get(target);
     try {
@@ -2109,6 +2154,8 @@ async function trackWalAndXfer(): Promise<void> {
       sdk.reachable("xfer_tail_ok");
     } catch (err) {
       await handleTcpErr(tcpAuditor, "xfer_audit", err);
+    } finally {
+      xferBusy = false;
     }
   }
 }
