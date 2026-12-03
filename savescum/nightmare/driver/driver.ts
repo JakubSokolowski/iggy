@@ -42,9 +42,11 @@ const T_MIXED = "t_mixed";
 const T_WAL = "t_wal";
 const T_XFER = "t_xfer";
 const T_META = "t_meta";
+const T_REPL = "t_repl";
 
 const CG_PRIMARY = "cg_primary";
 const CG_FENCE = "cg_fence";
+const CG_AUTO = "cg_auto";
 
 // --- Fast deterministic CRC32 for payload integrity ---
 const CRC_TABLE = new Uint32Array(256);
@@ -326,6 +328,10 @@ const tcpWriterA = makeTcpClient(1);
 const tcpWriterB = makeTcpClient(2);
 const tcpAuditor = makeTcpClient(0);
 const cgMembers: Client[] = [makeTcpClient(0), makeTcpClient(1), makeTcpClient(2)];
+const cgMonoClient = makeTcpClient(1);
+const cgAutoClient = makeTcpClient(2);
+const cgFenceA = makeTcpClient(0);
+const cgFenceB = makeTcpClient(1);
 
 let nightmareStreamId = 0;
 let secretStreamId = 0;
@@ -333,6 +339,7 @@ let ephemStreamId = 0;
 let cgPrimaryId = 0;
 let cgFenceId = 0;
 let cgMonoId = 0;
+let cgAutoId = 0;
 let cgMonoSeq = 1;
 let roUserId = 0;
 let dynRbacUserId = 0;
@@ -449,7 +456,7 @@ async function setupAll(): Promise<void> {
   await tcpAdmin.topic.create({
     streamId: STREAM,
     name: T_SCALE,
-    partitionCount: 2,
+    partitionCount: 3,
     replicationFactor: 3,
     partitionResizePolicy: PartitionResizePolicy.Mutable,
     compressionAlgorithm: CompressionAlgorithm.None,
@@ -511,6 +518,17 @@ async function setupAll(): Promise<void> {
     messagesRequiredToSave: 2,
   });
 
+  await tcpAdmin.topic.create({
+    streamId: STREAM,
+    name: T_REPL,
+    partitionCount: 2,
+    replicationFactor: 3,
+    durability: Durability.Replicated,
+    consumerOffsetDurability: Durability.Replicated,
+    segmentSize: 1024n * 1024n,
+    messagesRequiredToSave: 8,
+  });
+
   // Secret stream topic + seed secret message
   await tcpAdmin.topic.create({
     streamId: SECRET_STREAM,
@@ -549,34 +567,63 @@ async function setupAll(): Promise<void> {
   cgFenceId = g2.id;
   const g3 = await tcpAdmin.group.create({ streamId: STREAM, topicId: T_CG, name: `cg_mono_${cgMonoSeq}` });
   cgMonoId = g3.id;
+  const g4 = await tcpAdmin.group.create({ streamId: STREAM, topicId: T_CG, name: CG_AUTO });
+  cgAutoId = g4.id;
 
-  // Join two initial members to cg_primary so rebalancing is immediately hot
+  // Join initial members so rebalancing, mono offset, and autocommit work immediately
   await cgMembers[0].group.join({ streamId: STREAM, topicId: T_CG, groupId: cgPrimaryId });
   await cgMembers[1].group.join({ streamId: STREAM, topicId: T_CG, groupId: cgPrimaryId });
+  await cgMonoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgMonoId });
+  await cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId });
 
   // RBAC test users
   roUserId = await createUserHttp(RO_USER, RO_PASS, makeStreamReadOnlyPerms(nightmareStreamId));
   dynRbacUserId = await createUserHttp(DYN_RBAC_USER, DYN_RBAC_PASS, makeStreamReadOnlyPerms(nightmareStreamId));
   ephemRbacUserId = await createUserHttp(EPHEM_RBAC_USER, EPHEM_RBAC_PASS, makeStreamReadOnlyPerms(ephemStreamId));
 
-  // Seed initial messages in T_CG, T_SCALE, T_MIXED, T_WAL, T_XFER so every track has data from tick 1
+  // Seed initial messages in T_CG, T_SCALE (p0 + p2), T_MIXED, T_WAL, T_XFER, T_REPL
   for (let p = 0; p < 4; p++) {
-    const b = buildPayload(T_CG, "tcp", 0, 256);
+    const b1 = buildPayload(T_CG, "tcp", 0, 256);
+    const b2 = buildPayload(T_CG, "tcp", 0, 256);
     await tcpWriterA.message.send({
       streamId: STREAM,
       topicId: T_CG,
       partition: Partitioning.PartitionId(p),
-      messages: [{ id: b.id, payload: b.payloadStr }],
+      messages: [
+        { id: b1.id, payload: b1.payloadStr },
+        { id: b2.id, payload: b2.payloadStr },
+      ],
     });
   }
   await sendScaleP0(2);
+  // Seed partition 2 of T_SCALE and capture its initial checkpoint so partition_stale_checkpoint_fenced triggers fast
+  const p2Seed = buildPayload(T_SCALE, "tcp", scaleEpoch, 256);
+  await tcpWriterB.message.send({
+    streamId: STREAM,
+    topicId: T_SCALE,
+    partition: Partitioning.PartitionId(2),
+    messages: [{ id: p2Seed.id, payload: p2Seed.payloadStr }],
+  });
+  scaleActivePartTags.set(2, new Set([p2Seed.tag]));
+  const p2Poll = await tcpAuditor.message.poll({
+    streamId: STREAM,
+    topicId: T_SCALE,
+    consumer: { kind: 1, id: 702 },
+    partitionId: 2,
+    pollingStrategy: PollingStrategy.First,
+    count: 4,
+    autocommit: false,
+  });
+  const p2Cp = p2Poll.checkpoint();
+  if (p2Cp) scaleActivePartCp.set(2, p2Cp);
+
   await sendMixedTcp(0, 2);
   await sendMixedTcp(1, 2);
   await sendWal(2);
   await sendXferBurst(2);
 
   console.log(
-    `[nightmare] setup complete streamId=${nightmareStreamId} secretId=${secretStreamId} ephemId=${ephemStreamId} cgIds=${cgPrimaryId},${cgFenceId},${cgMonoId} users=${roUserId},${dynRbacUserId},${ephemRbacUserId}`
+    `[nightmare] setup complete streamId=${nightmareStreamId} secretId=${secretStreamId} ephemId=${ephemStreamId} cgIds=${cgPrimaryId},${cgFenceId},${cgMonoId},${cgAutoId} users=${roUserId},${dynRbacUserId},${ephemRbacUserId}`
   );
   sdk.setupComplete();
   await sdk.flush();
@@ -590,6 +637,8 @@ let cgBusy = false;
 let cgMonoBusy = false;
 let cgMonoAcked = -1n;
 let cgMonoNext = 0n;
+let cgAutoBusy = false;
+const cgAutoAcked = new Map<number, bigint>(); // partitionId -> highest auto-committed offset
 
 let cgFenceBusy = false;
 let cgFenceStage: "init" | "captured" | "left" = "init";
@@ -603,9 +652,10 @@ let cgEphemStage: "none" | "created" | "offset_stored" | "deleted" = "none";
 
 async function trackConsumerGroups(): Promise<void> {
   const action = sdk.drawWeighted([
-    [30, "produce_and_poll"],
-    [25, "rebalance_and_audit"],
-    [20, "mono_offset"],
+    [22, "produce_and_poll"],
+    [20, "rebalance_and_audit"],
+    [18, "mono_offset"],
+    [15, "auto_commit"],
     [15, "fence_cycle"],
     [10, "ephem_group"],
   ] as const);
@@ -788,7 +838,7 @@ async function trackConsumerGroups(): Promise<void> {
         const target = cgMonoNext;
         cgMonoNext += BigInt(1 + sdk.drawInt(0, 3));
         try {
-          const ok = await tcpAuditor.offset.store({
+          const ok = await cgMonoClient.offset.store({
             streamId: STREAM,
             topicId: T_CG,
             consumer: { kind: 2, id: cgMonoId },
@@ -801,25 +851,30 @@ async function trackConsumerGroups(): Promise<void> {
             sdk.maximize("cg_mono_offset", Number(target));
           }
         } catch (err) {
-          await handleTcpErr(tcpAuditor, "cg_mono_store", err);
-          // Ambiguous write: allocate a fresh monotonic group so a late commit never triggers a false rollback
-          cgMonoSeq += 1;
-          try {
-            const fresh = await tcpAdmin.group.create({
-              streamId: STREAM,
-              topicId: T_CG,
-              name: `cg_mono_${cgMonoSeq}`,
-            });
-            cgMonoId = fresh.id;
-            cgMonoAcked = -1n;
-            cgMonoNext = 0n;
-          } catch {
-            // retry next tick
+          await handleTcpErr(cgMonoClient, "cg_mono_store", err);
+          // Re-join or allocate a fresh monotonic group so a late commit never causes a false rollback
+          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+            await cgMonoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgMonoId }).catch(() => {});
+          } else {
+            cgMonoSeq += 1;
+            try {
+              const fresh = await tcpAdmin.group.create({
+                streamId: STREAM,
+                topicId: T_CG,
+                name: `cg_mono_${cgMonoSeq}`,
+              });
+              await cgMonoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: fresh.id });
+              cgMonoId = fresh.id;
+              cgMonoAcked = -1n;
+              cgMonoNext = 0n;
+            } catch {
+              // retry next tick
+            }
           }
         }
       } else {
         try {
-          const got = await tcpAuditor.offset.get({
+          const got = await cgMonoClient.offset.get({
             streamId: STREAM,
             topicId: T_CG,
             consumer: { kind: 2, id: cgMonoId },
@@ -840,7 +895,7 @@ async function trackConsumerGroups(): Promise<void> {
             sdk.reachable("cg_mono_get_ok");
           }
         } catch (err) {
-          await handleTcpErr(tcpAuditor, "cg_mono_get", err);
+          await handleTcpErr(cgMonoClient, "cg_mono_get", err);
         }
       }
     } finally {
@@ -849,16 +904,79 @@ async function trackConsumerGroups(): Promise<void> {
     return;
   }
 
+  if (action === "auto_commit") {
+    if (cgAutoBusy) return;
+    cgAutoBusy = true;
+    try {
+      if (sdk.drawBool(0.55) || cgAutoAcked.size === 0) {
+        try {
+          const polled = await cgAutoClient.message.poll({
+            streamId: STREAM,
+            topicId: T_CG,
+            consumer: { kind: 2, id: cgAutoId },
+            partitionId: null,
+            pollingStrategy: PollingStrategy.Next,
+            count: 2,
+            autocommit: true,
+          });
+          if (polled.messages.length > 0) {
+            const maxOff = polled.messages[polled.messages.length - 1].headers.offset;
+            const prev = cgAutoAcked.get(polled.partitionId);
+            if (prev === undefined || maxOff > prev) {
+              cgAutoAcked.set(polled.partitionId, maxOff);
+              sdk.reachable("cg_auto_commit_ok");
+            }
+          }
+        } catch (err) {
+          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+            await cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId }).catch(() => {});
+          } else {
+            await handleTcpErr(cgAutoClient, "cg_auto_poll", err);
+          }
+        }
+      } else {
+        const pid = sdk.drawChoice(Array.from(cgAutoAcked.keys()));
+        const expMin = cgAutoAcked.get(pid)!;
+        try {
+          const got = await cgAutoClient.offset.get({
+            streamId: STREAM,
+            topicId: T_CG,
+            consumer: { kind: 2, id: cgAutoId },
+            partitionId: pid,
+          });
+          if (got === null || got.storedOffset < expMin) {
+            console.error(
+              `[nightmare] BUG cg_autocommit_durable cg=${cgAutoId} pid=${pid} exp>=${expMin} got=${got ? got.storedOffset : "null"}`
+            );
+            sdk.always("cg_autocommit_durable", false, {
+              cgId: cgAutoId,
+              pid,
+              expectedMin: expMin.toString(),
+              got: got ? got.storedOffset.toString() : "null",
+            });
+            await sdk.flush();
+          } else {
+            sdk.always("cg_autocommit_durable", true);
+            sdk.reachable("cg_auto_get_ok");
+          }
+        } catch (err) {
+          await handleTcpErr(cgAutoClient, "cg_auto_get", err);
+        }
+      }
+    } finally {
+      cgAutoBusy = false;
+    }
+    return;
+  }
+
   if (action === "fence_cycle") {
     if (cgFenceBusy) return;
     cgFenceBusy = true;
     try {
-      const m0 = cgMembers[0];
-      const m1 = cgMembers[1];
       if (cgFenceStage === "init") {
         try {
-          await m0.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
-          const polled = await m0.message.poll({
+          await cgFenceA.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
+          const polled = await cgFenceA.message.poll({
             streamId: STREAM,
             topicId: T_CG,
             consumer: { kind: 2, id: cgFenceId },
@@ -874,21 +992,21 @@ async function trackConsumerGroups(): Promise<void> {
             sdk.reachable("cg_fence_captured");
           }
         } catch (err) {
-          await handleTcpErr(m0, "cg_fence_init", err);
+          await handleTcpErr(cgFenceA, "cg_fence_init", err);
         }
       } else if (cgFenceStage === "captured") {
         try {
-          await m0.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
-          await m1.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
+          await cgFenceA.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId });
+          await cgFenceB.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
           cgFenceStage = "left";
           sdk.reachable("cg_fence_left");
         } catch (err) {
-          await handleTcpErr(m0, "cg_fence_leave", err);
+          await handleTcpErr(cgFenceA, "cg_fence_leave", err);
         }
       } else if (cgFenceStage === "left" && cgFenceCheckpoint) {
         const staleCp = cgFenceCheckpoint;
         try {
-          await m0.offset.storePosition({
+          await cgFenceA.offset.storePosition({
             streamId: STREAM,
             topicId: T_CG,
             consumer: { kind: 2, id: cgFenceId },
@@ -911,9 +1029,9 @@ async function trackConsumerGroups(): Promise<void> {
             sdk.reachable("cg_fence_rejected");
             cgFenceCheckpoint = null;
             cgFenceStage = "init";
-            await m1.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
+            await cgFenceB.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgFenceId }).catch(() => {});
           } else {
-            await handleTcpErr(m0, "cg_fence_store", err);
+            await handleTcpErr(cgFenceA, "cg_fence_store", err);
           }
         }
       }
@@ -960,6 +1078,7 @@ async function trackConsumerGroups(): Promise<void> {
           } else {
             sdk.always("cg_recreate_offset_isolated", true);
           }
+          await tcpAdmin.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgEphemId });
           await tcpAdmin.offset.store({
             streamId: STREAM,
             topicId: T_CG,
@@ -967,6 +1086,7 @@ async function trackConsumerGroups(): Promise<void> {
             partitionId: 0,
             offset: 11n,
           });
+          await tcpAdmin.group.leave({ streamId: STREAM, topicId: T_CG, groupId: cgEphemId }).catch(() => {});
           cgEphemStage = "offset_stored";
         } catch (err) {
           await handleTcpErr(tcpAdmin, "cg_ephem_store", err);
@@ -1002,7 +1122,7 @@ async function trackConsumerGroups(): Promise<void> {
 // Track 1: Dynamic Partition Scaling & Partition Incarnation Fencing
 // ============================================================================
 let scaleBusy = false;
-let scalePartCount = 2;
+let scalePartCount = 3;
 let scaleEpoch = 1;
 const scaleP0Acked = new Map<string, bigint>(); // tag -> confirmed offset
 const scaleP0ObsTagByOff = new Map<bigint, string>();
@@ -1173,11 +1293,20 @@ async function trackPartitionScaling(): Promise<void> {
       return;
     }
 
-    if (action === "scale_down" && scalePartCount >= 2) {
+    if (action === "scale_down" && scalePartCount >= 3) {
+      // Strictly verify current partition count on the metadata leader so we NEVER delete partition 0!
+      const leader = await resolveMetadataLeader();
+      if (!leader) return;
+      const tInfo = await apiReq(leader, "GET", `/streams/${STREAM}/topics/${T_SCALE}`);
+      if (!tInfo.transportOk || tInfo.status !== 200 || !tInfo.json || typeof tInfo.json !== "object") return;
+      const leaderParts = Number((tInfo.json as Record<string, unknown>).partitions_count ?? 0);
+      if (!Number.isFinite(leaderParts) || leaderParts < 3) {
+        if (leaderParts >= 1) scalePartCount = leaderParts;
+        return;
+      }
+      scalePartCount = leaderParts;
       const hiPid = scalePartCount - 1;
-      try {
-        await tcpAdmin.partition.delete({ streamId: STREAM, topicId: T_SCALE, count: 1 });
-        scalePartCount -= 1;
+      const recordDeleted = () => {
         const active = scaleActivePartTags.get(hiPid);
         if (active && active.size > 0) {
           let dead = scaleDeletedPartTags.get(hiPid);
@@ -1193,13 +1322,18 @@ async function trackPartitionScaling(): Promise<void> {
           scaleStalePartCp.set(hiPid, cp);
           scaleActivePartCp.delete(hiPid);
         }
+      };
+      try {
+        await tcpAdmin.partition.delete({ streamId: STREAM, topicId: T_SCALE, count: 1 });
+        scalePartCount -= 1;
+        recordDeleted();
         sdk.reachable("partition_deleted");
         sdk.explore("scale_parts", String(scalePartCount));
       } catch (err) {
         await handleTcpErr(tcpAdmin, "partition_delete", err);
-        // Re-sync actual partition count from server
-        const t = await tcpAdmin.topic.get({ streamId: STREAM, topicId: T_SCALE }).catch(() => null);
-        if (t && t.partitionsCount >= 1) scalePartCount = t.partitionsCount;
+        // Pessimistically assume the delete may have committed so a retry can never delete partition 0
+        scalePartCount = Math.max(2, scalePartCount - 1);
+        recordDeleted();
       }
       return;
     }
@@ -1214,8 +1348,14 @@ async function trackPartitionScaling(): Promise<void> {
           sdk.explore("scale_parts", String(scalePartCount));
         } catch (err) {
           await handleTcpErr(tcpAdmin, "partition_create", err);
-          const t = await tcpAdmin.topic.get({ streamId: STREAM, topicId: T_SCALE }).catch(() => null);
-          if (t && t.partitionsCount >= 1) scalePartCount = t.partitionsCount;
+          const leader = await resolveMetadataLeader();
+          if (leader) {
+            const tInfo = await apiReq(leader, "GET", `/streams/${STREAM}/topics/${T_SCALE}`);
+            if (tInfo.transportOk && tInfo.status === 200 && tInfo.json && typeof tInfo.json === "object") {
+              const cnt = Number((tInfo.json as Record<string, unknown>).partitions_count ?? 0);
+              if (cnt >= 1) scalePartCount = cnt;
+            }
+          }
           return;
         }
       }
@@ -1602,9 +1742,11 @@ async function sendWal(count: number): Promise<void> {
   }
 }
 
+const replObsTagByOff: Array<Map<number, string>> = [new Map(), new Map()];
+
 async function sendXferBurst(batches: number): Promise<void> {
   for (let b = 0; b < batches; b++) {
-    const items = [buildPayload(T_XFER, "tcp", 0, 16384), buildPayload(T_XFER, "tcp", 0, 16384)];
+    const items = [buildPayload(T_XFER, "tcp", 0, 65536), buildPayload(T_XFER, "tcp", 0, 65536)];
     try {
       const res = await tcpWriterB.message.send({
         streamId: STREAM,
@@ -1640,11 +1782,12 @@ async function sendXferBurst(batches: number): Promise<void> {
 
 async function trackWalAndXfer(): Promise<void> {
   const action = sdk.drawWeighted([
-    [25, "wal_send"],
-    [25, "wal_audit"],
-    [25, "xfer_burst"],
-    [15, "xfer_audit"],
-    [10, "xfer_seg_del"],
+    [22, "wal_send"],
+    [20, "wal_audit"],
+    [22, "xfer_burst"],
+    [14, "xfer_audit"],
+    [12, "xfer_seg_del"],
+    [10, "repl_rw_audit"],
   ] as const);
 
   if (action === "wal_send") {
@@ -1717,12 +1860,11 @@ async function trackWalAndXfer(): Promise<void> {
   }
 
   if (action === "xfer_burst") {
-    await sendXferBurst(4);
+    await sendXferBurst(3);
     return;
   }
 
   if (action === "xfer_seg_del") {
-    if (xferBatches < 16) return;
     try {
       const t = await tcpAdmin.topic.get({ streamId: STREAM, topicId: T_XFER });
       const p0 = t?.partitions.find((p) => p.id === 0);
@@ -1732,6 +1874,60 @@ async function trackWalAndXfer(): Promise<void> {
       }
     } catch (err) {
       await handleTcpErr(tcpAdmin, "xfer_seg_del", err);
+    }
+    return;
+  }
+
+  if (action === "repl_rw_audit") {
+    const pid = sdk.drawInt(0, 1);
+    const node = sdk.drawChoice(HTTP_NODES);
+    if (sdk.drawBool(0.55)) {
+      const b = buildPayload(T_REPL, "http", 0, 512 + sdk.drawInt(0, 1536));
+      const res = await apiReq(node, "POST", `/streams/${STREAM}/topics/${T_REPL}/messages`, {
+        partitioning: { kind: "partition_id", value: encodeU32LEBase64(pid) },
+        messages: [{ id: 0, payload: b.payloadB64 }],
+      });
+      if (res.transportOk && res.status === 401) await loginRootAny();
+      if (res.transportOk && res.status >= 200 && res.status < 300) sdk.reachable("repl_send_ok");
+    } else {
+      const res = await apiReq(
+        node,
+        "GET",
+        `/streams/${STREAM}/topics/${T_REPL}/messages?consumer_id=932&partition_id=${pid}&kind=offset&value=0&count=50&auto_commit=false`
+      );
+      if (!res.transportOk || res.status !== 200 || !res.json || typeof res.json !== "object") return;
+      const msgs = Array.isArray((res.json as Record<string, unknown>).messages)
+        ? ((res.json as Record<string, unknown>).messages as HttpPolledMessage[])
+        : [];
+      let expOff = 0;
+      for (const m of msgs) {
+        const off = extractHttpOffset(m);
+        if (off !== expOff) {
+          sdk.always("replicated_offset_contiguous", false, { node, pid, expOff, got: off });
+          await sdk.flush();
+          return;
+        }
+        expOff += 1;
+        const dec = decodePayload(Buffer.from(String(m.payload ?? ""), "base64"));
+        if (!dec.ok || dec.data.topic !== T_REPL) {
+          sdk.always("replicated_payload_integrity", false, { node, pid, off, reason: dec.ok ? "topic" : dec.reason });
+          await sdk.flush();
+          return;
+        }
+        const prevTag = replObsTagByOff[pid].get(off);
+        if (prevTag !== undefined && prevTag !== dec.data.tag) {
+          console.error(`[nightmare] BUG replicated_log_immutable node=${node} pid=${pid} off=${off} prev=${prevTag} got=${dec.data.tag}`);
+          sdk.always("replicated_log_immutable", false, { node, pid, off, prevTag, got: dec.data.tag });
+          await sdk.flush();
+          return;
+        }
+        replObsTagByOff[pid].set(off, dec.data.tag);
+      }
+      if (msgs.length > 0) {
+        sdk.always("replicated_offset_contiguous", true);
+        sdk.always("replicated_payload_integrity", true);
+        sdk.always("replicated_log_immutable", true);
+      }
     }
     return;
   }
@@ -1939,12 +2135,12 @@ async function trackAuthAndRbac(): Promise<void> {
       // Occasionally create a short-TTL PAT to exercise personal_access_token_cleaner under clock jumps
       if (sdk.drawBool(0.25)) {
         const ttlName = `pat_ttl_${++patSeq}`;
-        await apiReq(leader, "POST", "/personal-access-tokens", { name: ttlName, expiry: 3_000_000 });
+        await apiReq(leader, "POST", "/personal-access-tokens", { name: ttlName, expiry: "3s" });
       }
 
       if (!activePat) {
         const name = `pat_perm_${++patSeq}`;
-        const cr = await apiReq(leader, "POST", "/personal-access-tokens", { name, expiry: null });
+        const cr = await apiReq(leader, "POST", "/personal-access-tokens", { name, expiry: "never_expire" });
         if (cr.transportOk && cr.status === 401) {
           await loginRootAny();
           return;
@@ -2334,7 +2530,7 @@ console.log(`[nightmare] swarm profile: ${profileKey}`);
 sdk.explore("swarm_profile", profileKey);
 
 async function workerLoop(workerId: number): Promise<void> {
-  if (workerId > 0) await sleep(workerId * 12);
+  if (workerId > 0) await sleep(workerId * 8);
   while (true) {
     const track = sdk.drawChoice(activeTracks);
     try {
@@ -2342,8 +2538,8 @@ async function workerLoop(workerId: number): Promise<void> {
     } catch (err) {
       await checkTcpProto(`track_${track.name}`, err);
     }
-    await sleep(8);
+    await sleep(4);
   }
 }
 
-await Promise.all([workerLoop(0), workerLoop(1), workerLoop(2)]);
+await Promise.all([workerLoop(0), workerLoop(1), workerLoop(2), workerLoop(3)]);
