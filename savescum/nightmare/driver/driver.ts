@@ -621,11 +621,13 @@ async function setupAll(): Promise<void> {
   await sendWal(2);
   await sendXferBurst(2);
 
+  const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
   console.log(
-    `[nightmare] setup complete streamId=${nightmareStreamId} secretId=${secretStreamId} ephemId=${ephemStreamId} cgIds=${cgPrimaryId},${cgFenceId},${cgMonoId},${cgAutoId} users=${roUserId},${dynRbacUserId},${ephemRbacUserId}`
+    `[nightmare] setup complete engine=${prepared.engine} streamId=${nightmareStreamId} secretId=${secretStreamId} ephemId=${ephemStreamId} cgIds=${cgPrimaryId},${cgFenceId},${cgMonoId},${cgAutoId} users=${roUserId},${dynRbacUserId},${ephemRbacUserId}`
   );
   sdk.setupComplete();
   await sdk.flush();
+  return prepared;
 }
 
 // ============================================================================
@@ -2754,26 +2756,65 @@ const TRACKS: Array<{ name: string; run: () => Promise<void> }> = [
   { name: "meta_ephem", run: trackMetaAndEphem },
 ];
 
-await setupAll();
+const prepared = await setupAll();
 
-// Swarm profile: each explored branch focuses intense concurrent pressure on a subset of 2..6 tracks!
-const activeMask = sdk.swarmProfile(TRACKS.length, 2);
-const activeTracks = TRACKS.filter((_, i) => activeMask[i]);
-const profileKey = activeTracks.map((t) => t.name).join("+");
-console.log(`[nightmare] swarm profile: ${profileKey}`);
-sdk.explore("swarm_profile", profileKey);
+const WORKLOAD_FEATURES = [
+  "cg",
+  "scale",
+  "mixed",
+  "wal_xfer",
+  "auth_rbac",
+  "meta_ephem",
+] as const;
 
-async function workerLoop(workerId: number): Promise<void> {
-  if (workerId > 0) await sleep(workerId * 8);
-  while (true) {
-    const track = sdk.drawChoice(activeTracks);
-    try {
-      await track.run();
-    } catch (err) {
-      await checkTcpProto(`track_${track.name}`, err);
+async function runConcurrentTracks(
+  activeTracks: ReadonlyArray<{ name: string; run: () => Promise<void> }>
+): Promise<void> {
+  const workerLoop = async (workerId: number): Promise<void> => {
+    if (workerId > 0) await sleep(workerId * 8);
+    while (true) {
+      const track = sdk.drawChoice(activeTracks);
+      try {
+        await track.run();
+      } catch (err) {
+        await checkTcpProto(`track_${track.name}`, err);
+      }
+      await sleep(4);
     }
-    await sleep(4);
-  }
+  };
+  await Promise.all([workerLoop(0), workerLoop(1), workerLoop(2), workerLoop(3)]);
 }
 
-await Promise.all([workerLoop(0), workerLoop(1), workerLoop(2), workerLoop(3)]);
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  await runConcurrentTracks(TRACKS);
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const mask = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+  });
+  const activeTracks = TRACKS.filter((t) => mask[t.name as (typeof WORKLOAD_FEATURES)[number]]);
+  console.log(`[nightmare] swarm profile: ${activeTracks.map((t) => t.name).join("+")}`);
+  await runConcurrentTracks(activeTracks);
+} else {
+  const rules: Record<string, { apply: (_ctx: sdk.WorkloadRuleContext, s: { step: number }) => Promise<void> }> = {};
+  for (const track of TRACKS) {
+    rules[track.name] = {
+      apply: async (_ctx, s) => {
+        try {
+          await track.run();
+        } catch (err) {
+          await checkTcpProto(`track_${track.name}`, err);
+        }
+        s.step += 1;
+      },
+    };
+  }
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules,
+  });
+}

@@ -216,9 +216,10 @@ await createTopicChecked(EPHEM_STREAM, {
   },
 });
 
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting abyss persisted-only Iggy 0.10.0 workload");
+console.log(`driver: setup_complete sent, starting abyss persisted-only Iggy 0.10.0 ${prepared.engine} workload`);
 
 interface MsgEnvelope {
   tag: string;
@@ -980,26 +981,112 @@ async function opAuditMetadataChanges(workerId: number): Promise<void> {
 
 type Action = () => Promise<void>;
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "send_wal_ac",
+  "seg_del",
+  "auto_commit",
+  "delete_offset",
+  "ephem_stream",
+  "user_lifecycle",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   if (workerId > 1) await Bun.sleep(workerId * 15);
   while (true) {
-    const actions: Action[] = [
-      () => opSendWalOrAc(),
-      () => opSendWalOrAc(),
-      () => opSegDelCycle(workerId),
-      () => opSegDelCycle(workerId),
-      () => opAutoCommitCycle(workerId),
-      () => opDeleteConsumerOffsetCycle(workerId),
-      () => opEphemStreamCycle(workerId),
-      () => opUserLifecycle(workerId),
+    const actions: Action[] = [];
+    if (enabled.send_wal_ac) actions.push(() => opSendWalOrAc(), () => opSendWalOrAc());
+    if (enabled.seg_del) actions.push(() => opSegDelCycle(workerId), () => opSegDelCycle(workerId));
+    if (enabled.auto_commit) actions.push(() => opAutoCommitCycle(workerId));
+    if (enabled.delete_offset) actions.push(() => opDeleteConsumerOffsetCycle(workerId));
+    if (enabled.ephem_stream) actions.push(() => opEphemStreamCycle(workerId));
+    if (enabled.user_lifecycle) actions.push(() => opUserLifecycle(workerId));
+    actions.push(
       () => opAuditMetadataChanges(workerId),
       () => auditSimpleTopic(workerId, TOPIC_WAL),
-      () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT),
-    ];
+      () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT)
+    );
     const action = sdk.randomChoice(actions);
     await action();
     await Bun.sleep(6);
   }
 }
 
-await Promise.all([workerLoop(1), workerLoop(2), workerLoop(3)]);
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn = Object.fromEntries(
+    WORKLOAD_FEATURES.map((f) => [f, true])
+  ) as Record<WorkloadFeature, boolean>;
+  await Promise.all([workerLoop(1, allOn), workerLoop(2, allOn), workerLoop(3, allOn)]);
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+  });
+  await Promise.all([workerLoop(1, features), workerLoop(2, features), workerLoop(3, features)]);
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      send_wal_ac: {
+        weight: 2,
+        apply: async (_ctx, s) => {
+          await opSendWalOrAc();
+          s.step += 1;
+        },
+      },
+      seg_del: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opSegDelCycle(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+      auto_commit: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          await opAutoCommitCycle(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+      delete_offset: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          await opDeleteConsumerOffsetCycle(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+      ephem_stream: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          await opEphemStreamCycle(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+      user_lifecycle: {
+        weight: 1,
+        apply: async (ctx, s) => {
+          await opUserLifecycle(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      audit: {
+        pauseFaults: true,
+        check: async (ctx) => {
+          const w = ctx.drawInt(1, 3);
+          await opAuditMetadataChanges(w);
+          await auditSimpleTopic(w, TOPIC_WAL);
+          await auditSimpleTopic(w, TOPIC_AUTOCOMMIT);
+        },
+      },
+    },
+  });
+}

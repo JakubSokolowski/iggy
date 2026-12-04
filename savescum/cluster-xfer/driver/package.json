@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "apache-iggy": "0.11.0"
+    "apache-iggy": "0.11.0",
+    "@hegeldev/hegel": "0.6.3",
+    "@hegeldev/hegel-linux-x64": "0.6.3"
   }
 }

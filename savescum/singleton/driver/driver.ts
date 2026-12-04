@@ -454,24 +454,98 @@ async function main() {
   await exerciseOffsets(client, 0);
   await exerciseOffsets(client, 1);
 
-  console.log("[driver] singleton setup complete");
+  const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
+  console.log(`[driver] singleton setup complete (engine=${prepared.engine})`);
   sdk.setupComplete();
   await sdk.flush();
 
-  for (let tick = 1; ; tick++) {
-    const r = sdk.randomInt(100);
-    if (r < 45) {
-      await sendDurable(client, sdk.randomInt(2), 1 + sdk.randomInt(4), 1024 + sdk.randomInt(4096));
-    } else if (r < 68) {
-      await auditDurable(client, sdk.randomInt(2));
-    } else if (r < 80) {
-      await exerciseOffsets(client, sdk.randomInt(2));
-    } else if (r < 92) {
-      await exerciseTtlAndSegments(client);
-    } else {
-      await exerciseRecreateAndFence(client);
+  const WORKLOAD_FEATURES = [
+    "send_durable",
+    "offsets",
+    "ttl_segments",
+    "recreate_fence",
+  ] as const;
+  type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+  const runLoop = async (enabled: Record<WorkloadFeature, boolean>): Promise<void> => {
+    for (let tick = 1; ; tick++) {
+      const weighted: Array<readonly [number, () => Promise<void>]> = [];
+      if (enabled.send_durable) {
+        weighted.push([
+          45,
+          () => sendDurable(client, sdk.randomInt(2), 1 + sdk.randomInt(4), 1024 + sdk.randomInt(4096)),
+        ]);
+      }
+      if (enabled.offsets) weighted.push([12, () => exerciseOffsets(client, sdk.randomInt(2))]);
+      if (enabled.ttl_segments) weighted.push([12, () => exerciseTtlAndSegments(client)]);
+      if (enabled.recreate_fence) weighted.push([8, () => exerciseRecreateAndFence(client)]);
+      weighted.push([23, () => auditDurable(client, sdk.randomInt(2))]);
+      const action = sdk.drawWeighted(weighted);
+      await action();
+      await sleep(30);
     }
-    await sleep(30);
+  };
+
+  if (prepared.engine === "legacy") {
+    sdk.explore("workload_engine", "legacy");
+    await runLoop({
+      send_durable: true,
+      offsets: true,
+      ttl_segments: true,
+      recreate_fence: true,
+    });
+  } else if (prepared.engine === "swarm") {
+    sdk.explore("workload_engine", "swarm");
+    const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+      minActive: 2,
+      allOnProbability: 0.15,
+      probabilities: { send_durable: 0.7 },
+    });
+    await runLoop(features);
+  } else {
+    await sdk.runWorkload({
+      prepared,
+      stepCount: 1000,
+      initialState: () => ({ step: 0 }),
+      rules: {
+        send_durable: {
+          weight: 4,
+          apply: async (ctx, s) => {
+            await sendDurable(client, ctx.drawInt(0, 1), ctx.drawInt(1, 4), ctx.drawInt(1024, 5119));
+            s.step += 1;
+          },
+        },
+        offsets: {
+          weight: 2,
+          apply: async (ctx, s) => {
+            await exerciseOffsets(client, ctx.drawInt(0, 1));
+            s.step += 1;
+          },
+        },
+        ttl_segments: {
+          weight: 2,
+          apply: async (_ctx, s) => {
+            await exerciseTtlAndSegments(client);
+            s.step += 1;
+          },
+        },
+        recreate_fence: {
+          weight: 1,
+          apply: async (_ctx, s) => {
+            await exerciseRecreateAndFence(client);
+            s.step += 1;
+          },
+        },
+      },
+      invariants: {
+        audit_durable: {
+          pauseFaults: true,
+          check: async (ctx) => {
+            await auditDurable(client, ctx.drawInt(0, 1));
+          },
+        },
+      },
+    });
   }
 }
 

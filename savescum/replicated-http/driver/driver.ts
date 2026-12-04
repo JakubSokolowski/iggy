@@ -220,9 +220,10 @@ async function setupTopics(): Promise<void> {
 
 await waitForClusterReady();
 await setupTopics();
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting deep 3-node Apache Iggy 0.10.0 workload");
+console.log(`driver: setup_complete sent, starting deep 3-node Apache Iggy 0.10.0 ${prepared.engine} workload`);
 
 // Ground-truth structures
 interface SentMsgInfo {
@@ -842,28 +843,107 @@ async function auditMetadata(workerId: number): Promise<void> {
 
 type Action = () => Promise<void>;
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "send_messages",
+  "consumer_offsets",
+  "metadata_churn",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   if (workerId > 1) {
     await Bun.sleep(workerId * 15);
   }
   while (true) {
-    const actions: Action[] = [
-      () => opSendMessages(workerId),
-      () => opSendMessages(workerId),
-      () => opSendMessages(workerId),
-      () => opAdvanceConsumerOffset(workerId),
-      () => opAdvanceConsumerOffset(workerId),
-      () => opMetadataChurn(),
+    const actions: Action[] = [];
+    if (enabled.send_messages) {
+      actions.push(
+        () => opSendMessages(workerId),
+        () => opSendMessages(workerId),
+        () => opSendMessages(workerId)
+      );
+    }
+    if (enabled.consumer_offsets) {
+      actions.push(
+        () => opAdvanceConsumerOffset(workerId),
+        () => opAdvanceConsumerOffset(workerId)
+      );
+    }
+    if (enabled.metadata_churn) {
+      actions.push(() => opMetadataChurn());
+    }
+    actions.push(
       () => auditPartition(workerId, TOPIC_PERSIST, sdk.randomInt(2)),
       () => auditPartition(workerId, TOPIC_WAL_ONLY, 0),
       () => auditPartition(workerId, TOPIC_REPLICATED, sdk.randomInt(2)),
       () => auditConsumerOffsets(workerId),
-      () => auditMetadata(workerId),
-    ];
+      () => auditMetadata(workerId)
+    );
     const action = sdk.randomChoice(actions);
     await action();
     await Bun.sleep(8);
   }
 }
 
-await Promise.all([workerLoop(1), workerLoop(2), workerLoop(3)]);
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn: Record<WorkloadFeature, boolean> = {
+    send_messages: true,
+    consumer_offsets: true,
+    metadata_churn: true,
+  };
+  await Promise.all([workerLoop(1, allOn), workerLoop(2, allOn), workerLoop(3, allOn)]);
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 1,
+    allOnProbability: 0.15,
+    probabilities: { send_messages: 0.7 },
+  });
+  await Promise.all([workerLoop(1, features), workerLoop(2, features), workerLoop(3, features)]);
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      send_messages: {
+        weight: 3,
+        apply: async (ctx, s) => {
+          await opSendMessages(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+      consumer_offsets: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opAdvanceConsumerOffset(ctx.drawInt(1, 3));
+          s.step += 1;
+        },
+      },
+      metadata_churn: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opMetadataChurn();
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      audit: {
+        pauseFaults: true,
+        check: async (ctx) => {
+          const w = ctx.drawInt(1, 3);
+          await auditPartition(w, TOPIC_PERSIST, ctx.drawInt(0, 1));
+          await auditPartition(w, TOPIC_WAL_ONLY, 0);
+          await auditPartition(w, TOPIC_REPLICATED, ctx.drawInt(0, 1));
+          await auditConsumerOffsets(w);
+          await auditMetadata(w);
+        },
+      },
+    },
+  });
+}

@@ -471,33 +471,96 @@ async function main() {
   await auditTailAndContiguity(auditor, T_XFER, true);
   await auditTailAndContiguity(auditor, T_NO_DEL, false);
 
-  console.log("[driver] xfer setup complete");
+  const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
+  console.log(`[driver] xfer setup complete (engine=${prepared.engine})`);
   sdk.setupComplete();
   await sdk.flush();
 
-  for (let tick = 1; ; tick++) {
-    const r = sdk.randomInt(100);
-    if (r < 45) {
-      // Burst 8x 32 KiB = 256 KiB (> 16 KiB ring AND 4 ops -> guarantees full state transfer + rolls 1 MiB segments!)
-      for (let b = 0; b < 8; b++) {
-        const ok = await writeBigBatch(writer, T_XFER, 2, 16384);
-        if (!ok) break;
-      }
-      if (xferBatchesWritten >= 32) {
-        await maybeDeleteSegment(admin);
-      }
-    } else if (r < 72) {
-      for (let b = 0; b < 6; b++) {
-        const ok = await writeBigBatch(writer, T_NO_DEL, 2, 16384);
-        if (!ok) break;
-      }
-    } else if (r < 86) {
-      await auditTailAndContiguity(auditor, T_XFER, true);
-      await auditTailAndContiguity(auditor, T_NO_DEL, false);
-    } else {
-      await exerciseOffsets(auditor);
+  const WORKLOAD_FEATURES = ["xfer_burst", "no_del_burst", "offsets"] as const;
+  type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+  const runXferBurst = async (): Promise<void> => {
+    for (let b = 0; b < 8; b++) {
+      const ok = await writeBigBatch(writer, T_XFER, 2, 16384);
+      if (!ok) break;
     }
-    await sleep(10);
+    if (xferBatchesWritten >= 32) {
+      await maybeDeleteSegment(admin);
+    }
+  };
+
+  const runNoDelBurst = async (): Promise<void> => {
+    for (let b = 0; b < 6; b++) {
+      const ok = await writeBigBatch(writer, T_NO_DEL, 2, 16384);
+      if (!ok) break;
+    }
+  };
+
+  const runAudit = async (): Promise<void> => {
+    await auditTailAndContiguity(auditor, T_XFER, true);
+    await auditTailAndContiguity(auditor, T_NO_DEL, false);
+  };
+
+  const runLoop = async (enabled: Record<WorkloadFeature, boolean>): Promise<void> => {
+    for (let tick = 1; ; tick++) {
+      const weighted: Array<readonly [number, () => Promise<void>]> = [];
+      if (enabled.xfer_burst) weighted.push([45, runXferBurst]);
+      if (enabled.no_del_burst) weighted.push([27, runNoDelBurst]);
+      if (enabled.offsets) weighted.push([14, () => exerciseOffsets(auditor)]);
+      weighted.push([14, runAudit]);
+      const action = sdk.drawWeighted(weighted);
+      await action();
+      await sleep(10);
+    }
+  };
+
+  if (prepared.engine === "legacy") {
+    sdk.explore("workload_engine", "legacy");
+    await runLoop({ xfer_burst: true, no_del_burst: true, offsets: true });
+  } else if (prepared.engine === "swarm") {
+    sdk.explore("workload_engine", "swarm");
+    const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+      minActive: 1,
+      allOnProbability: 0.15,
+    });
+    await runLoop(features);
+  } else {
+    await sdk.runWorkload({
+      prepared,
+      stepCount: 1000,
+      initialState: () => ({ step: 0 }),
+      rules: {
+        xfer_burst: {
+          weight: 4,
+          apply: async (_ctx, s) => {
+            await runXferBurst();
+            s.step += 1;
+          },
+        },
+        no_del_burst: {
+          weight: 3,
+          apply: async (_ctx, s) => {
+            await runNoDelBurst();
+            s.step += 1;
+          },
+        },
+        offsets: {
+          weight: 2,
+          apply: async (_ctx, s) => {
+            await exerciseOffsets(auditor);
+            s.step += 1;
+          },
+        },
+      },
+      invariants: {
+        audit_tail: {
+          pauseFaults: true,
+          check: async () => {
+            await runAudit();
+          },
+        },
+      },
+    });
   }
 }
 
