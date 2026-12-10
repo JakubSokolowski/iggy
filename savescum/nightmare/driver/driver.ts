@@ -1260,9 +1260,12 @@ async function trackPartitionScaling(): Promise<void> {
 
     if (action === "audit_p0") {
       const expected = new Map(scaleP0Acked.entries());
+      const pageSize = 200;
+      const maxPages = Math.max(200, Math.ceil((expected.size + 1000) / pageSize) + 10);
       let nextOff = 0n;
+      let reachedEnd = false;
       const seenTags = new Set<string>();
-      for (let page = 0; page < 20; page++) {
+      for (let page = 0; page < maxPages; page++) {
         let polled;
         try {
           polled = await tcpAuditor.message.poll({
@@ -1271,12 +1274,16 @@ async function trackPartitionScaling(): Promise<void> {
             consumer: { kind: 1, id: 701 },
             partitionId: 0,
             pollingStrategy: PollingStrategy.Offset(nextOff),
-            count: 50,
+            count: pageSize,
             autocommit: false,
           });
         } catch (err) {
           await handleTcpErr(tcpAuditor, "scale_p0_poll", err);
           return;
+        }
+        if (polled.messages.length === 0) {
+          reachedEnd = true;
+          break;
         }
         for (const m of polled.messages) {
           const off = m.headers.offset;
@@ -1301,14 +1308,17 @@ async function trackPartitionScaling(): Promise<void> {
           scaleP0ObsTagByOff.set(off, dec.data.tag);
           seenTags.add(dec.data.tag);
         }
-        if (polled.messages.length < 50) break;
+        if (nextOff > polled.currentOffset) {
+          reachedEnd = true;
+          break;
+        }
       }
       if (seenTags.size > 0) {
         sdk.always("scale_p0_contiguous", true);
         sdk.always("scale_p0_immutable", true);
         sdk.always("scale_payload_integrity", true);
       }
-      if (expected.size > 0) {
+      if (reachedEnd && expected.size > 0) {
         for (const [tag, expOff] of expected.entries()) {
           if (!seenTags.has(tag)) {
             console.error(`[nightmare] BUG scale_p0_durable missing=${tag} expOff=${expOff} seen=${seenTags.size}`);
@@ -1572,25 +1582,35 @@ async function auditMixed(pid: number, viaHttp: boolean): Promise<void> {
   const expected = new Map(mixedAcked[pid].entries());
   const obsTagByOff = mixedObsTagByOff[pid];
   const obsOffByTag = mixedObsOffByTag[pid];
+  const pageSize = 200;
+  const maxPages = Math.max(200, Math.ceil((expected.size + 1000) / pageSize) + 10);
   const seenTags = new Map<string, number>();
   let nextOff = 0;
+  let reachedEnd = false;
 
   if (viaHttp) {
     const node = sdk.drawChoice(HTTP_NODES);
-    for (let page = 0; page < 25; page++) {
+    for (let page = 0; page < maxPages; page++) {
       const res = await apiReq(
         node,
         "GET",
-        `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=920&partition_id=${pid}&kind=offset&value=${nextOff}&count=50&auto_commit=false`
+        `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=920&partition_id=${pid}&kind=offset&value=${nextOff}&count=${pageSize}&auto_commit=false`
       );
       if (res.transportOk && res.status === 401) {
         await loginRootAny();
         return;
       }
       if (!res.transportOk || res.status !== 200 || !res.json || typeof res.json !== "object") return;
-      const msgs = Array.isArray((res.json as Record<string, unknown>).messages)
-        ? ((res.json as Record<string, unknown>).messages as HttpPolledMessage[])
-        : [];
+      const body = res.json as { current_offset?: number; messages?: HttpPolledMessage[] };
+      const msgs = Array.isArray(body.messages) ? body.messages : [];
+      if (msgs.length === 0) {
+        reachedEnd = true;
+        break;
+      }
+      const curOff =
+        typeof body.current_offset === "number" && Number.isFinite(body.current_offset)
+          ? body.current_offset
+          : null;
       for (const m of msgs) {
         const off = extractHttpOffset(m);
         if (off !== nextOff) {
@@ -1645,10 +1665,13 @@ async function auditMixed(pid: number, viaHttp: boolean): Promise<void> {
         obsTagByOff.set(off, tag);
         obsOffByTag.set(tag, off);
       }
-      if (msgs.length < 50) break;
+      if ((curOff !== null && nextOff > curOff) || (curOff === null && msgs.length < pageSize)) {
+        reachedEnd = true;
+        break;
+      }
     }
   } else {
-    for (let page = 0; page < 25; page++) {
+    for (let page = 0; page < maxPages; page++) {
       let polled;
       try {
         polled = await tcpAuditor.message.poll({
@@ -1657,12 +1680,16 @@ async function auditMixed(pid: number, viaHttp: boolean): Promise<void> {
           consumer: { kind: 1, id: 921 },
           partitionId: pid,
           pollingStrategy: PollingStrategy.Offset(BigInt(nextOff)),
-          count: 50,
+          count: pageSize,
           autocommit: false,
         });
       } catch (err) {
         await handleTcpErr(tcpAuditor, "mixed_tcp_poll", err);
         return;
+      }
+      if (polled.messages.length === 0) {
+        reachedEnd = true;
+        break;
       }
       for (const m of polled.messages) {
         const off = Number(m.headers.offset);
@@ -1700,7 +1727,10 @@ async function auditMixed(pid: number, viaHttp: boolean): Promise<void> {
         obsTagByOff.set(off, tag);
         obsOffByTag.set(tag, off);
       }
-      if (polled.messages.length < 50) break;
+      if (BigInt(nextOff) > polled.currentOffset) {
+        reachedEnd = true;
+        break;
+      }
     }
   }
 
@@ -1711,7 +1741,7 @@ async function auditMixed(pid: number, viaHttp: boolean): Promise<void> {
     sdk.always("mixed_offset_immutable", true);
     sdk.reachable(viaHttp ? "mixed_http_audit_ok" : "mixed_tcp_audit_ok");
   }
-  if (expected.size > 0) {
+  if (reachedEnd && expected.size > 0) {
     for (const [tag, origin] of expected.entries()) {
       if (!seenTags.has(tag)) {
         console.error(`[nightmare] BUG mixed_acked_durable via=${viaHttp ? "http" : "tcp"} pid=${pid} missing=${tag} origin=${origin}`);
@@ -1954,9 +1984,12 @@ async function trackWalAndXfer(): Promise<void> {
 
   if (action === "wal_audit") {
     const expected = new Map(walAcked.entries());
+    const pageSize = 200;
+    const maxPages = Math.max(200, Math.ceil((expected.size + 1000) / pageSize) + 10);
     let nextOff = 0n;
+    let reachedEnd = false;
     const seen = new Set<string>();
-    for (let page = 0; page < 20; page++) {
+    for (let page = 0; page < maxPages; page++) {
       let polled;
       try {
         polled = await tcpAuditor.message.poll({
@@ -1965,12 +1998,16 @@ async function trackWalAndXfer(): Promise<void> {
           consumer: { kind: 1, id: 930 },
           partitionId: 0,
           pollingStrategy: PollingStrategy.Offset(nextOff),
-          count: 50,
+          count: pageSize,
           autocommit: false,
         });
       } catch (err) {
         await handleTcpErr(tcpAuditor, "wal_poll", err);
         return;
+      }
+      if (polled.messages.length === 0) {
+        reachedEnd = true;
+        break;
       }
       for (const m of polled.messages) {
         const off = m.headers.offset;
@@ -1995,14 +2032,17 @@ async function trackWalAndXfer(): Promise<void> {
         walObsTagByOff.set(off, dec.data.tag);
         seen.add(dec.data.tag);
       }
-      if (polled.messages.length < 50) break;
+      if (nextOff > polled.currentOffset) {
+        reachedEnd = true;
+        break;
+      }
     }
     if (seen.size > 0) {
       sdk.always("wal_offset_contiguous", true);
       sdk.always("wal_payload_integrity", true);
       sdk.always("wal_log_immutable", true);
     }
-    if (expected.size > 0) {
+    if (reachedEnd && expected.size > 0) {
       for (const [tag, expOff] of expected.entries()) {
         if (!seen.has(tag)) {
           console.error(`[nightmare] BUG wal_unflushed_durable missing=${tag} expOff=${expOff}`);

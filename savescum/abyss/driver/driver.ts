@@ -387,14 +387,17 @@ async function auditSimpleTopic(workerId: number, topic: string): Promise<void> 
   const tagToOff = topic === TOPIC_WAL ? walObsOffByTag : acObsOffByTag;
   const node = sdk.randomChoice(NODES);
 
+  const pageSize = 200;
+  const maxPages = Math.max(200, Math.ceil((expectedMap.size + 1000) / pageSize) + 10);
   let nextOffset = 0;
+  let reachedEnd = false;
   const seenTags = new Map<string, number>();
   let curOff = -1;
-  for (let page = 0; page < 30; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const res = await apiReq(
       node,
       "GET",
-      `/streams/${STREAM_NAME}/topics/${topic}/messages?consumer_id=900&partition_id=0&kind=offset&value=${nextOffset}&count=50&auto_commit=false`,
+      `/streams/${STREAM_NAME}/topics/${topic}/messages?consumer_id=900&partition_id=0&kind=offset&value=${nextOffset}&count=${pageSize}&auto_commit=false`,
       undefined,
       1200
     );
@@ -406,6 +409,10 @@ async function auditSimpleTopic(workerId: number, topic: string): Promise<void> 
     const body = res.json as { current_offset?: number; messages?: PolledMessage[] };
     const msgs = Array.isArray(body.messages) ? body.messages : [];
     if (typeof body.current_offset === "number") curOff = body.current_offset;
+    if (msgs.length === 0) {
+      reachedEnd = true;
+      break;
+    }
 
     for (const m of msgs) {
       const off = extractOffset(m);
@@ -459,7 +466,10 @@ async function auditSimpleTopic(workerId: number, topic: string): Promise<void> 
       tagToOff.set(tag, off);
       offToTag.set(off, tag);
     }
-    if (msgs.length < 50) break;
+    if ((curOff >= 0 && nextOffset > curOff) || (curOff < 0 && msgs.length < pageSize)) {
+      reachedEnd = true;
+      break;
+    }
   }
 
   if (seenTags.size > 0) {
@@ -468,7 +478,7 @@ async function auditSimpleTopic(workerId: number, topic: string): Promise<void> 
     sdk.always("persisted_log_immutable", true);
   }
 
-  if (expectedMap.size > 0) {
+  if (reachedEnd && expectedMap.size > 0) {
     const missing: string[] = [];
     for (const t of expectedMap.keys()) {
       if (!seenTags.has(t)) {

@@ -543,14 +543,16 @@ async function auditPartition(workerId: number, topic: string, partId: number): 
   const isPersisted = topic === TOPIC_PERSIST || topic === TOPIC_WAL_ONLY;
   const node = sdk.randomChoice(NODES);
 
-  const pageSize = 50;
+  const pageSize = 200;
+  const maxPages = Math.max(200, Math.ceil((expectedMap.size + 1000) / pageSize) + 10);
   let nextOffset = 0;
+  let reachedEnd = false;
   const seenOffsets = new Set<number>();
   const seenTags = new Map<string, number>(); // tag -> offset
   let reportedCurrentOffset = -1;
   let pagesRead = 0;
 
-  while (pagesRead < 40) {
+  while (pagesRead < maxPages) {
     pagesRead += 1;
     const res = await apiReq(
       node,
@@ -571,6 +573,10 @@ async function auditPartition(workerId: number, topic: string, partId: number): 
     const msgs = Array.isArray(body.messages) ? body.messages : [];
     if (typeof body.current_offset === "number") {
       reportedCurrentOffset = body.current_offset;
+    }
+    if (msgs.length === 0) {
+      reachedEnd = true;
+      break;
     }
 
     for (const m of msgs) {
@@ -692,7 +698,11 @@ async function auditPartition(workerId: number, topic: string, partId: number): 
       }
     }
 
-    if (msgs.length < pageSize) {
+    if (
+      (reportedCurrentOffset >= 0 && nextOffset > reportedCurrentOffset) ||
+      (reportedCurrentOffset < 0 && msgs.length < pageSize)
+    ) {
+      reachedEnd = true;
       break;
     }
   }
@@ -705,7 +715,7 @@ async function auditPartition(workerId: number, topic: string, partId: number): 
   }
 
   // Persisted durability check: EVERY acknowledged message on persisted topics MUST be present!
-  if (isPersisted && expectedMap.size > 0) {
+  if (isPersisted && reachedEnd && expectedMap.size > 0) {
     const missing: string[] = [];
     for (const tag of expectedMap.keys()) {
       if (!seenTags.has(tag)) {
