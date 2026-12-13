@@ -218,8 +218,35 @@ async function setupTopics(): Promise<void> {
   console.log(`driver: consumer group cg_main status=${cg.status}`);
 }
 
+async function waitForPartitionAdmission(stream: string, topic: string): Promise<void> {
+  for (let attempt = 1; attempt <= 60; attempt++) {
+    let openCount = 0;
+    for (const node of NODES) {
+      const res = await apiReq(
+        node,
+        "GET",
+        `/streams/${stream}/topics/${topic}/consumer-offsets?consumer_id=999&partition_id=0`,
+        undefined,
+        800,
+        true,
+        false
+      );
+      if (res.transportOk && (res.status === 200 || res.status === 404)) {
+        openCount += 1;
+      }
+    }
+    if (openCount === NODES.length) {
+      console.log(`driver: partition admission open across ${NODES.length} nodes attempt=${attempt}`);
+      return;
+    }
+    await Bun.sleep(250);
+  }
+  throw new Error(`timed out waiting for partition admission on ${stream}/${topic}`);
+}
+
 await waitForClusterReady();
 await setupTopics();
+await waitForPartitionAdmission(STREAM_NAME, TOPIC_PERSIST);
 const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
