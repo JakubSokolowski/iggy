@@ -956,6 +956,63 @@ function iggyErrorId(resp: ApiResp): number | undefined {
   return typeof id === "number" ? id : undefined;
 }
 
+type CommittedDeleteLookup =
+  | { kind: "deleted"; op?: bigint }
+  | { kind: "not_deleted" }
+  | { kind: "unknown" };
+
+async function findCommittedUserDeletion(
+  seedNode: string,
+  u: TrackedUser
+): Promise<CommittedDeleteLookup> {
+  // Prefer the confirmed leader so `/metadata/changes` is not lagging behind
+  // a just-committed DELETE.
+  const leader = await discoverConfirmedLeader(seedNode);
+  const queryNode = leader ? leader.url : seedNode;
+  let url = "/metadata/changes?from=earliest&limit=200";
+  let sawAnyRecord = false;
+  for (let page = 0; page < 25; page++) {
+    const res = await apiReq(queryNode, "GET", url, undefined, 1200);
+    if (!res.transportOk || res.status !== 200 || !res.json || typeof res.json !== "object") {
+      return { kind: "unknown" };
+    }
+    const obj = res.json as Record<string, unknown>;
+    const records = Array.isArray(obj.records)
+      ? (obj.records as Array<Record<string, unknown>>)
+      : [];
+    if (page === 0 && records.length > 0 && u.createFloor !== undefined) {
+      const firstOp = typeof records[0].op === "number" ? BigInt(records[0].op) : undefined;
+      if (firstOp !== undefined && firstOp > u.createFloor) {
+        // Retention window moved past the user's creation op; absence here cannot
+        // prove the user was never deleted.
+        return { kind: "unknown" };
+      }
+    }
+    for (const rec of records) {
+      sawAnyRecord = true;
+      if (rec.group !== "users" || rec.kind !== "user_deleted") continue;
+      if (rec.username !== u.username) continue;
+      if (typeof rec.user_id === "number" && rec.user_id !== u.id) continue;
+      if (
+        u.createdAt !== undefined &&
+        typeof rec.user_created_at === "number" &&
+        rec.user_created_at !== u.createdAt
+      ) {
+        continue;
+      }
+      return {
+        kind: "deleted",
+        op: typeof rec.op === "number" ? BigInt(rec.op) : undefined,
+      };
+    }
+    if (obj.has_more !== true || typeof obj.next !== "string" || obj.next.length === 0) {
+      return sawAnyRecord ? { kind: "not_deleted" } : { kind: "unknown" };
+    }
+    url = `/metadata/changes?after=${encodeURIComponent(obj.next)}&limit=200`;
+  }
+  return { kind: "unknown" };
+}
+
 async function reconcilePendingDeletes(seedNode: string): Promise<void> {
   if (pendingDeletes.size === 0) return;
   let url = "/metadata/changes?from=earliest&limit=200";
@@ -1249,9 +1306,26 @@ async function opUserLifecycle(workerId: number): Promise<void> {
       } else if (del.transportOk && del.status === 503 && iggyErrorId(del) === 58) {
         // Proven transient rejection before consensus admission: user remains active.
       } else if (del.transportOk && del.status === 404) {
-        // First-attempt 404 on an active user could be real durability loss: keep
-        // active and run the authoritative durability check immediately.
-        await checkUserDurable(workerId, u, node);
+        // HTTP/1.1 clients (including Bun's fetch on keep-alive TCP RST) may
+        // transparently retry an idempotent DELETE after the first attempt
+        // already committed (204 lost to RST), returning 404 on the retry.
+        // Reconcile against /metadata/changes before treating 404 as loss.
+        const lookup = await findCommittedUserDeletion(node, u);
+        if (lookup.kind === "deleted") {
+          activeUsers.delete(u.username);
+          pendingDeletes.delete(u.username);
+          u.deleteFloor = lookup.op;
+          deletedUsers.set(u.username, u);
+          sdk.reachable("user_delete_404_reconciled");
+          await probeLinearizableUserVisibility(workerId, u, "deleted");
+        } else if (lookup.kind === "unknown") {
+          activeUsers.delete(u.username);
+          pendingDeletes.set(u.username, u);
+          sdk.reachable("user_delete_ambiguous");
+        } else {
+          // Proven no committed user_deleted record: real durability loss candidate.
+          await checkUserDurable(workerId, u, node);
+        }
       } else {
         // Transport drop/reset/timeout or 502/504: detached DELETE may still
         // commit on the server. Move out of activeUsers into pendingDeletes so

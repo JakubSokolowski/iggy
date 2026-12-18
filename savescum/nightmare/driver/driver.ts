@@ -558,39 +558,17 @@ async function setupAll(): Promise<void> {
   });
   console.log("[nightmare] setup: topics created, seeding t_secret");
   const secMsg = buildPayload("t_secret", "tcp", 0, 64);
-  try {
-    await retrySetup(
-      "seed_secret",
-      () =>
-        tcpAdmin.message.send({
-          streamId: SECRET_STREAM,
-          topicId: "t_secret",
-          partition: Partitioning.PartitionId(0),
-          messages: [{ id: secMsg.id, payload: secMsg.payloadStr }],
-        }),
-      1
-    );
-  } catch (err) {
-    const httpResults: string[] = [];
-    for (const node of HTTP_NODES) {
-      const r = await apiReq(
-        node,
-        "POST",
-        `/streams/${SECRET_STREAM}/topics/t_secret/messages`,
-        {
-          partitioning: { kind: "partition_id", value: encodeU32LEBase64(0) },
-          messages: [{ id: Number(secMsg.id), payload: secMsg.payloadB64 }],
-        },
-        { timeoutMs: 4000, check500: false }
-      );
-      httpResults.push(`${node.slice(-11)}=${r.status}:${r.text.slice(0, 80)}`);
-    }
-    const meta = await apiReq(HTTP_NODES[0], "GET", "/cluster/metadata", undefined, { timeoutMs: 2000, check500: false });
-    const topicInfo = await apiReq(HTTP_NODES[0], "GET", `/streams/${SECRET_STREAM}/topics/t_secret`, undefined, { timeoutMs: 2000, check500: false });
-    const diag = `seed_secret_diag tcpErr=${String(err).slice(0, 120)} http=[${httpResults.join("; ")}] topic=${topicInfo.status}:${topicInfo.text.slice(0, 180)} meta=${meta.status}:${meta.text.slice(0, 180)}`;
-    console.error(`[nightmare] ${diag}`);
-    throw new Error(diag);
-  }
+  await retrySetup(
+    "seed_secret",
+    () =>
+      tcpAdmin.message.send({
+        streamId: SECRET_STREAM,
+        topicId: "t_secret",
+        partition: Partitioning.PartitionId(0),
+        messages: [{ id: secMsg.id, payload: secMsg.payloadStr }],
+      }),
+    12
+  );
   console.log("[nightmare] setup: seed_secret ok");
 
   // Ephemeral stream initial topic
