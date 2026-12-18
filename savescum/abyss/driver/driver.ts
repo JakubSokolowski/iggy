@@ -362,6 +362,9 @@ let segDelCount = 0;
 let segDelObservedTagByOff = new Map<number, string>();
 // Messages acked AFTER the most recent segment deletion (must NEVER vanish unless deleted by a later segdel!)
 let segDelPostTags = new Set<string>();
+// Upper bound on total messages potentially committed since the last confirmed/uncertain delete
+// (includes ambiguous/timed-out sends that may still commit and push earlier messages out of kind=last&count=12).
+let segDelMaxSinceDelete = 0;
 
 // 3. Auto-commit consumer offset tracker (TOPIC_AUTOCOMMIT)
 let autoCommitBusy = false;
@@ -444,10 +447,12 @@ async function auditSimpleTopic(workerId: number, topic: string): Promise<void> 
   const seenTags = new Map<string, number>();
   let curOff = -1;
   for (let page = 0; page < maxPages; page++) {
+    // Use zero-wait deferred poll so transient local segment read EIO surfaces as 503
+    // TransientNotAccepted rather than an empty 200 OK (intentional immediate-poll behavior).
     const res = await apiReq(
       node,
       "GET",
-      `/streams/${STREAM_NAME}/topics/${topic}/messages?consumer_id=900&partition_id=0&kind=offset&value=${nextOffset}&count=${pageSize}&auto_commit=false`,
+      `/streams/${STREAM_NAME}/topics/${topic}/messages/deferred?consumer_id=900&partition_id=0&kind=offset&value=${nextOffset}&count=${pageSize}&auto_commit=false&wait_us=0`,
       undefined,
       1200
     );
@@ -577,8 +582,13 @@ async function opSegDelCycle(workerId: number): Promise<void> {
       );
       if (res.transportOk && res.status >= 200 && res.status < 300) {
         segDelSentBytes += 4 * 65536;
+        segDelMaxSinceDelete += built.length;
         for (const b of built) segDelPostTags.add(b.tag);
         sdk.reachable("segdel_send_ok");
+      } else if (!(res.transportOk && res.status === 503 && iggyErrorId(res) === 58)) {
+        // Ambiguous send outcome (timeout/reset/502/504): may still commit and count toward tail size.
+        segDelSentBytes += 4 * 65536;
+        segDelMaxSinceDelete += built.length;
       }
     } else if (pick === 3 && segDelSentBytes >= 1_200_000) {
       // Delete 1 oldest sealed segment via DELETE /streams/{s}/topics/{t}/partitions/0?segments_count=1
@@ -594,15 +604,20 @@ async function opSegDelCycle(workerId: number): Promise<void> {
         segDelSentBytes = Math.max(0, segDelSentBytes - 1_000_000);
         // Any message written BEFORE this delete might have been in the deleted segment; clear post-delete expectation
         segDelPostTags.clear();
+        segDelMaxSinceDelete = 0;
         sdk.reachable("segdel_deleted_ok");
         sdk.explore("segdel_count", String(Math.min(10, segDelCount)));
+      } else if (!(res.transportOk && res.status === 503 && iggyErrorId(res) === 58)) {
+        // Ambiguous delete outcome: may still commit on the server.
+        segDelPostTags.clear();
+        segDelMaxSinceDelete = 0;
       }
     } else {
-      // Audit tail of TOPIC_SEGDEL using kind=last (doesn't transfer megabytes of old segments!)
+      // Audit tail of TOPIC_SEGDEL using zero-wait deferred kind=last so transient disk EIO returns 503.
       const res = await apiReq(
         node,
         "GET",
-        `/streams/${STREAM_NAME}/topics/${TOPIC_SEGDEL}/messages?consumer_id=910&partition_id=0&kind=last&value=0&count=12&auto_commit=false`,
+        `/streams/${STREAM_NAME}/topics/${TOPIC_SEGDEL}/messages/deferred?consumer_id=910&partition_id=0&kind=last&value=0&count=12&auto_commit=false&wait_us=0`,
         undefined,
         1500
       );
@@ -651,8 +666,9 @@ async function opSegDelCycle(workerId: number): Promise<void> {
           sdk.always("segdel_tail_contiguous", true);
           sdk.always("segdel_log_immutable", true);
         }
-        // If we have <= 12 post-delete messages acked, ALL of them must be present in the last 12!
-        if (segDelPostTags.size > 0 && segDelPostTags.size <= 12) {
+        // If at most 12 messages (acked OR ambiguous) could have committed since the
+        // last delete, ALL acked post-delete tags must be present in the last 12!
+        if (segDelPostTags.size > 0 && segDelMaxSinceDelete <= 12) {
           for (const t of segDelPostTags) {
             if (!seenTags.has(t)) {
               console.error(`driver[w${workerId}]: BUG segdel_tail_durable node=${node} missing=${t} postCount=${segDelPostTags.size} tailCount=${msgs.length}`);
@@ -677,10 +693,11 @@ async function opAutoCommitCycle(workerId: number): Promise<void> {
   try {
     const node = sdk.randomChoice(NODES);
     if (sdk.randomInt(2) === 0 && acAcked.size > autoCommitNextReadOff) {
+      // Committing polls require POST .../messages/deferred (GET with auto_commit=true is rejected).
       const res = await apiReq(
         node,
-        "GET",
-        `/streams/${STREAM_NAME}/topics/${TOPIC_AUTOCOMMIT}/messages?consumer_id=${AUTO_COMMIT_CID}&partition_id=0&kind=offset&value=${autoCommitNextReadOff}&count=2&auto_commit=true`,
+        "POST",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_AUTOCOMMIT}/messages/deferred?consumer_id=${AUTO_COMMIT_CID}&partition_id=0&kind=offset&value=${autoCommitNextReadOff}&count=2&auto_commit=true&wait_us=0`,
         undefined,
         1200
       );

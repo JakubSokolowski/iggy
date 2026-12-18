@@ -2355,13 +2355,13 @@ async function trackAuthAndRbac(): Promise<void> {
             await apiReq(leader, "DELETE", `/users/${oldest.id}`).catch(() => {});
           }
           sdk.reachable("rbac_revoked");
-          // Immediately verify on leader that a fresh login cannot poll s_nightmare!
+          // Immediately verify on leader with linearizable consistency that a fresh login cannot poll s_nightmare!
           const { token } = await loginHttp(leader, cand.username, cand.pass);
           if (token) {
             const poll = await apiReq(
               leader,
               "GET",
-              `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=881&partition_id=0&kind=first&value=0&count=1&auto_commit=false`,
+              `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=881&partition_id=0&kind=first&value=0&count=1&auto_commit=false&consistency=linearizable`,
               undefined,
               { token }
             );
@@ -2383,7 +2383,9 @@ async function trackAuthAndRbac(): Promise<void> {
       }
 
       // Periodically re-check a permanently-revoked user across ANY node after faults!
-      // (Default HTTP consistency awaits the metadata floor, so revocation MUST hold on every node.)
+      // Default HTTP consistency is bounded-stale (freshness lease K) and its RYW
+      // floor is scoped to the same user on the same node, so cross-user cross-node
+      // revocation enforcement requires consistency=linearizable.
       if (permanentlyRevokedUsers.length > 0) {
         const targetUser = sdk.drawChoice(permanentlyRevokedUsers);
         const checkNode = sdk.drawBool(0.5) ? leader : sdk.drawChoice(HTTP_NODES);
@@ -2392,7 +2394,7 @@ async function trackAuthAndRbac(): Promise<void> {
           const poll = await apiReq(
             checkNode,
             "GET",
-            `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=881&partition_id=0&kind=first&value=0&count=1&auto_commit=false`,
+            `/streams/${STREAM}/topics/${T_MIXED}/messages?consumer_id=881&partition_id=0&kind=first&value=0&count=1&auto_commit=false&consistency=linearizable`,
             undefined,
             { token }
           );
