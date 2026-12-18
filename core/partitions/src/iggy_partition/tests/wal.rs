@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use consensus::VsrAction;
+use iggy_binary_protocol::StartViewChangeHeader;
+use server_common::disk_io::{DataFile, DiskIo, direct_test_supported};
 
 #[compio::test]
 async fn given_wal_lane_published_persisted_runs_when_idle_should_leave_the_tick_retry_set() {
@@ -209,6 +212,106 @@ async fn given_an_unacknowledged_no_wal_tail_when_installing_should_allow_repair
         .unwrap();
     assert!(receiver.log.journal().inner.is_empty());
     assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(
+        receiver.consensus.is_storage_recovering(),
+        "the live backup must recover its log after the transfer erased its tail"
+    );
+
+    let consensus = receiver.consensus();
+    let view = (0..consensus.request_start_view_ticks() * u64::from(consensus::PROBE_ATTEMPTS_MAX))
+        .flat_map(|_| {
+            consensus.tick_clock().advance();
+            consensus.tick(PlaneKind::Partitions)
+        })
+        .find_map(|action| match action {
+            VsrAction::SendStartViewChange { view, .. } => Some(view),
+            VsrAction::SendDoViewChange { .. }
+            | VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendStartView { .. }
+            | VsrAction::SendPrepareOk { .. }
+            | VsrAction::RetransmitPrepares { .. }
+            | VsrAction::RetryLocalWrite { .. }
+            | VsrAction::RebuildPipeline { .. }
+            | VsrAction::CommitJournal
+            | VsrAction::SendCommit { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. } => None,
+        })
+        .expect("the receiver may elect after unanswered probes");
+    let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.cluster = TEST_CLUSTER;
+            header.group = consensus.group();
+            header.replica = 2;
+            header.view = view;
+        });
+    let vote = consensus
+        .handle_start_view_change(PlaneKind::Partitions, peer.header())
+        .iter()
+        .find_map(|action| consensus.do_view_change_frame(action))
+        .expect("the backup sends its own vote");
+    assert!(vote.header().log_scanned());
+    assert!(vote.header().untrusted_log());
+    assert_eq!(vote.header().op, 2);
+    assert_eq!(vote.header().commit, 1);
+}
+
+#[compio::test]
+async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should_probe_the_view() {
+    let (directory, mut receiver) = transfer_receiver();
+    let tail = checksummed_segment_prepare(2, 0, 1, b"tail");
+    receiver
+        .log
+        .journal()
+        .inner
+        .append(tail.into_frozen())
+        .await
+        .unwrap();
+    receiver.consensus().sequencer().set_sequence(2);
+    let missing = crate::state_transfer::StagedSegmentMeta {
+        start_offset: 0,
+        end_offset: 0,
+        index_size: 0,
+        size: 8,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        log_staging: directory.path().join("00000000000000000000.log.staging"),
+        index_staging: directory.path().join("00000000000000000000.index.staging"),
+        checksum: 0,
+        linked: false,
+        gap_start: None,
+        holds_placed: false,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        next_offset: 1,
+        ..Default::default()
+    };
+    let error = receiver
+        .install_state_transfer(&repair_config(), 2, vec![missing], &offsets.encode())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::state_transfer::PartitionInstallError::SwapIo { .. }
+        ),
+        "{error:?}"
+    );
+    assert!(receiver.log.journal().inner.is_empty());
+    let consensus = receiver.consensus();
+    assert_eq!(consensus.commit_min(), 0);
+    assert!(consensus.is_storage_recovering());
+    assert!((0..consensus.request_start_view_ticks()).any(|_| {
+        consensus.tick_clock().advance();
+        consensus
+            .tick(PlaneKind::Partitions)
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
+    }));
 }
 
 /// An install below the head keeps the head, and an offer at or below the
@@ -245,6 +348,9 @@ async fn given_a_suffix_snapshot_when_an_install_keeps_the_head_should_invalidat
         "a suffix snapshot taken before the install still matches the log, so the \
              next DoViewChange offers bodies the install wiped"
     );
+
+    assert!(!receiver.consensus().is_storage_recovering());
+    assert!(receiver.consensus().is_normal());
 }
 
 /// A replica that needs state transfer while producers keep writing. The
@@ -315,6 +421,7 @@ async fn given_commit_max_advanced_during_the_pull_when_installing_should_land_a
     );
     assert_eq!(receiver.consensus().commit_min(), 1);
     assert_eq!(receiver.consensus().sequencer().current_sequence(), 1);
+    assert!(!receiver.consensus().is_storage_recovering());
     assert_eq!(
         receiver.consensus().commit_max(),
         4,
@@ -352,6 +459,7 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
         prefix_len as u64,
         false,
         &Cell::new(false),
+        partition.disk_io(),
     )
     .await
     .unwrap();
@@ -398,6 +506,7 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
         prefix_len as u64,
         false,
         &Cell::new(false),
+        partition.disk_io(),
     )
     .await
     .unwrap();
@@ -1123,7 +1232,7 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     assert_eq!(layout(&partition), vec![(0, 1, true), (2, 2, false)]);
 
     // A due checkpoint, as the shard tick starts it. The byte trigger needs
-    // half of a WAL budget of at least 128 MiB, so the test requests it.
+    // at least 48 MiB, so the test requests it.
     persistence.request_checkpoint();
     assert!(partition.needs_persistence_checkpoint());
     partition.checkpoint_persistence(&config).await;
@@ -1167,16 +1276,30 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
 #[compio::test]
 async fn given_bodies_past_the_ring_byte_cap_when_read_back_should_return_the_replicated_prepares()
 {
+    Box::pin(check_released_bodies(DiskIo::Buffered)).await;
+}
+
+#[compio::test]
+async fn given_direct_io_when_repair_reads_released_bodies_should_return_the_replicated_prepares() {
+    Box::pin(check_released_bodies(DiskIo::Direct)).await;
+}
+
+async fn check_released_bodies(disk_io: DiskIo) {
     const RECORDS_PER_SEGMENT: u64 = 2;
     const OPS: u64 = 4;
     const PAYLOAD: [u8; 4096] = [7; 4096];
 
     let root = tempfile::tempdir().unwrap();
+    if disk_io == DiskIo::Direct && !direct_test_supported(root.path()).await {
+        return;
+    }
     let mut config = repair_config();
+    config.disk_io = disk_io;
     config.path_layout.streams_root = root.path().to_string_lossy().into_owned();
     let directory = std::path::PathBuf::from(config.get_partition_path(1, 1, 0));
     std::fs::create_dir_all(&directory).unwrap();
     let (mut partition, _) = recording_partition_at(1, 3);
+    partition.set_disk_io(disk_io);
     partition.set_partition_dir(directory.to_string_lossy().into_owned());
     partition.runtime_options.durability = iggy_common::Durability::Replicated;
     partition.runtime_options.consumer_offset_durability = iggy_common::Durability::Replicated;
@@ -1227,26 +1350,7 @@ async fn given_bodies_past_the_ring_byte_cap_when_read_back_should_return_the_re
     settle_partition_io(&mut partition, &config).await;
     writer.await;
     settle_partition_io(&mut partition, &config).await;
-    let released: Vec<_> = prepares[..prepares.len() - 1]
-        .iter()
-        .map(|prepare| {
-            partition
-                .log
-                .journal()
-                .inner
-                .evicted_header(prepare.header().op)
-                .expect("the byte cap released this body")
-        })
-        .collect();
-    let mut bodies = crate::ReleasedRead::new(&partition.log, released.clone())
-        .read()
-        .await;
-    for (evicted, prepare) in released.iter().zip(&prepares) {
-        let body = bodies
-            .take(evicted)
-            .expect("the read brings every body back");
-        assert_eq!(body.as_slice(), prepare.as_slice());
-    }
+    verify_released_prepares(&partition, &prepares, segment_size).await;
 
     partition
         .remove_sealed_segments_up_to(RECORDS_PER_SEGMENT - 1)
@@ -1260,6 +1364,70 @@ async fn given_bodies_past_the_ring_byte_cap_when_read_back_should_return_the_re
         Some(RECORDS_PER_SEGMENT + 1),
         "repair answers RangeEvicted for the ops of the removed segment"
     );
+}
+
+async fn verify_released_prepares(
+    partition: &IggyPartition<RecordingBus>,
+    prepares: &[Message<PrepareHeader>],
+    segment_size: IggyByteSize,
+) {
+    let released: Vec<_> = prepares[..prepares.len() - 1]
+        .iter()
+        .map(|prepare| {
+            partition
+                .log
+                .journal()
+                .inner
+                .evicted_header(prepare.header().op)
+                .expect("the byte cap released this body")
+        })
+        .collect();
+    let _ = crate::ReleasedRead::take_direct_bytes();
+    let mut bodies =
+        crate::ReleasedRead::new(&partition.log, released.clone(), partition.disk_io())
+            .read()
+            .await;
+    let expected_bytes = if partition.disk_io() == DiskIo::Direct {
+        prepares[..released.len()]
+            .iter()
+            .map(|message| message.body().len() as u64)
+            .sum()
+    } else {
+        0
+    };
+    assert_eq!(crate::ReleasedRead::take_direct_bytes(), expected_bytes);
+    assert_eq!(crate::ReleasedRead::take_direct_bytes(), 0);
+    for (evicted, prepare) in released.iter().zip(prepares) {
+        let body = bodies
+            .take(evicted)
+            .expect("the read brings every body back");
+        assert_eq!(body.as_slice(), prepare.as_slice());
+    }
+
+    if partition.disk_io() == DiskIo::Direct {
+        let path = partition.log.messages_path(0).unwrap();
+        let mut options = compio::fs::OpenOptions::new();
+        let _: &mut compio::fs::OpenOptions = options.write(true);
+        let file = DataFile::open_with(path, options, partition.disk_io())
+            .await
+            .unwrap();
+        assert_eq!(file.cached_pages().unwrap(), 0);
+        file.truncate(segment_size.as_bytes_u64() - 1)
+            .await
+            .unwrap();
+        let mut torn =
+            crate::ReleasedRead::new(&partition.log, released.clone(), partition.disk_io())
+                .read()
+                .await;
+        assert_eq!(
+            torn.take(&released[0]).unwrap().as_slice(),
+            prepares[0].as_slice()
+        );
+        assert_eq!(
+            torn.take_failure(&released[1]).unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
 }
 
 #[compio::test]

@@ -1,0 +1,1275 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::shedding::set_overloaded;
+use super::*;
+
+fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryRebalanceHeader) {
+    let (shard, _inbox) = owner();
+    let probe = arm(&shard, MovePhase::Probe);
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        replica,
+        REPLICAS,
+        probe.namespace,
+        Rc::clone(&shard.bus),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(PARTITION_VIEW);
+    consensus.init();
+    consensus.restore_commit_state(COMMITTED, COMMITTED);
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        shard.plane.partitions().config().segment_size,
+    );
+    partition.set_created_revision(probe.created_revision);
+    (partition, probe)
+}
+
+#[test]
+fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
+    for changed in [
+        "incarnation",
+        "configuration epoch",
+        "view",
+        "observed newer view",
+        "prefix",
+        "unapplied",
+        "recovering",
+        "unproved",
+        "transfer",
+        "transfer session",
+        "transfer re-arm",
+        "repair",
+        "ceded",
+        "recovery barrier",
+        "transition",
+    ] {
+        let (mut partition, mut probe) = ready_partition(TARGET);
+        assert!(
+            partition_ready(&partition, &probe, false),
+            "ready fixture: {changed}"
+        );
+        match changed {
+            "incarnation" => probe.created_revision += 1,
+            "configuration epoch" => probe.configuration_epoch += 1,
+            "view" => probe.partition_view += 1,
+            "observed newer view" => partition.consensus().observe_newer_view(PARTITION_VIEW + 1),
+            "prefix" => probe.commit += 1,
+            "unapplied" => partition.consensus().advance_commit_max(COMMITTED + 1),
+            "recovering" => partition.consensus().begin_view_probe(),
+            "unproved" => partition.consensus().fence_view_log(COMMITTED, COMMITTED),
+            "transfer" => partition
+                .consensus()
+                .set_state_transfer_stage(StateTransferStage::AwaitingTarget),
+            "transfer session" => {
+                let (shard, _inbox) = owner();
+                partition.set_transfer(Some(
+                    partitions::state_transfer::PartitionTransferSession {
+                        nonce: NONCE,
+                        peer: SOURCE,
+                        commit_op: 0,
+                        artifacts: Vec::new(),
+                        target_accepted: false,
+                        idle_ticks: 0,
+                        spill: None,
+                        scan: None,
+                        seed: None,
+                        pulled_len: 0,
+                        slot: shard.plane.partitions().transfer_slot(),
+                    },
+                ));
+            }
+            "transfer re-arm" => {
+                partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
+                    peer: SOURCE,
+                    after_ticks: 1,
+                });
+            }
+            "repair" => {
+                partition.set_repair(Some(partitions::RepairSession {
+                    nonce: NONCE,
+                    view: PARTITION_VIEW,
+                    from_op: COMMITTED + 1,
+                    commit_to_op: COMMITTED + 1,
+                    fetch_to_op: COMMITTED + 1,
+                    floor: None,
+                    peer: SOURCE,
+                    idle_ticks: 0,
+                    floor_pulled_from: 0,
+                    requested_from: None,
+                }));
+            }
+            "ceded" => partition.consensus().init_as_backup(),
+            "recovery barrier" => partition.consensus().set_recovery_barrier(COMMITTED + 1),
+            "transition" => {
+                partition.defer_view_truncation((COMMITTED + 1)..=u64::MAX, Vec::new(), None);
+            }
+            _ => unreachable!(),
+        }
+        assert!(!partition_ready(&partition, &probe, false), "{changed}");
+    }
+}
+
+#[test]
+fn given_partition_probe_when_catch_up_is_not_steady_should_refuse() {
+    for changed in ["trailed", "repaired lately"] {
+        let (partition, probe) = ready_partition(TARGET);
+        let now = partition.consensus().message_bus().monotonic_now();
+        if changed == "trailed" {
+            let trail_start = now.checked_sub(2 * partitions::CATCH_UP_TRAIL_MAX).unwrap();
+            partition
+                .catch_up
+                .observe(trail_start, COMMITTED, COMMITTED + 1, false);
+            partition.catch_up.observe(
+                trail_start + 2 * partitions::CATCH_UP_TRAIL_MAX,
+                COMMITTED,
+                COMMITTED + 1,
+                false,
+            );
+            partition.catch_up.observe(now, COMMITTED, COMMITTED, false);
+        } else {
+            partition.catch_up.observe(
+                now.checked_sub(STABLE_INTERVAL / 2).unwrap(),
+                COMMITTED,
+                COMMITTED,
+                true,
+            );
+        }
+        assert!(!partition_ready(&partition, &probe, false), "{changed}");
+    }
+}
+
+/// Commits applied every half second until the bus clock, from
+/// `STABLE_INTERVAL` before it.
+fn apply_traffic_until_now(partition: &IggyPartition<Rc<RecordingBus>>) {
+    let now = partition.consensus().message_bus().monotonic_now();
+    let step = STABLE_INTERVAL / 10;
+    let mut at = now.checked_sub(STABLE_INTERVAL + step).unwrap();
+    let mut commit = COMMITTED - 12;
+    while at <= now {
+        partition.catch_up.observe(at, commit, commit, false);
+        at += step;
+        commit += 1;
+    }
+}
+
+#[test]
+fn given_a_node_on_primary_probation_when_its_partition_stood_idle_should_refuse() {
+    let (partition, probe) = ready_partition(TARGET);
+    assert!(partition_ready(&partition, &probe, false));
+
+    assert!(!partition_ready(&partition, &probe, true));
+}
+
+#[test]
+fn given_a_node_on_primary_probation_when_it_kept_up_under_traffic_should_accept() {
+    let (partition, probe) = ready_partition(TARGET);
+    apply_traffic_until_now(&partition);
+
+    assert!(partition_ready(&partition, &probe, true));
+}
+
+#[test]
+fn given_a_node_with_a_lost_primary_should_be_on_probation_until_the_watch_ends() {
+    let (shard, _inbox) = owner();
+    assert!(!shard.primary_probation());
+
+    shard.note_primary_lost(IggyNamespace::new(1, 1, 0), PARTITION_VIEW);
+    assert!(shard.primary_probation());
+    assert_eq!(shard.metrics.partition_primaries_lost_value(), 1);
+
+    let watch = u64::try_from(MOVE_WATCH_INTERVAL.as_micros()).unwrap();
+    let lost_at = 7_000_000;
+    assert!(on_probation(lost_at + 1, lost_at + watch - 1));
+    assert!(!on_probation(lost_at + 1, lost_at + watch));
+    assert!(!on_probation(0, lost_at));
+}
+
+/// Only shard 0 of a node holds the metadata group, and every shard hands
+/// off. So the pass must find the primary of a view without that group.
+pub(super) fn owner_with_no_metadata_group() -> (TestShard, Receiver<ShardFrame>) {
+    let (mut shard, inbox) = owner();
+    shard.plane.inner_mut().0.consensus = None;
+    (shard, inbox)
+}
+
+/// A group that this node leads in view 0, with its metadata and its route,
+/// so a handoff accepts it.
+pub(super) fn insert_led_partition(shard: &TestShard, namespace: IggyNamespace) {
+    insert_partition(shard, namespace, 0);
+}
+
+/// A group in normal status in `view`, with its metadata and its route.
+pub(super) fn insert_partition(shard: &TestShard, namespace: IggyNamespace, view: u32) {
+    let streams = shard.plane.metadata().mux_stm.streams();
+    streams.seed_namespace(namespace, namespace.inner(), 0);
+    let created_revision = streams.created_revision_for_namespace(namespace).unwrap();
+    shard.shards_table.insert(
+        namespace,
+        PartitionLocation::new(ShardId::new(0), created_revision),
+    );
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        0,
+        REPLICAS,
+        namespace.inner(),
+        Rc::clone(&shard.bus),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    consensus.set_view(view);
+    consensus.set_log_view(view);
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        shard.plane.partitions().config().segment_size,
+    );
+    partition.set_created_revision(created_revision);
+    shard.plane.partitions().insert(namespace, partition);
+}
+
+/// The vote of node 1 for `next_view` of a group in `view`, as this shard
+/// receives it.
+async fn node_1_votes(shard: &TestShard, namespace: IggyNamespace, view: u32, next_view: u32) {
+    insert_partition(shard, namespace, view);
+    let created_revision = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .created_revision();
+    // Consensus answers the vote with frames that this bus does not record.
+    shard.bus.disconnected.set(true);
+    shard
+        .dispatch_message(
+            vote_of_node_1(namespace.inner(), created_revision, next_view),
+            None,
+        )
+        .await;
+    shard.bus.disconnected.set(false);
+}
+
+/// Peers that the pass in progress takes for nodes that leave, as a node mask.
+fn peers_taken_for_leaving(shard: &TestShard) -> u32 {
+    match &*shard.primary_handoff.borrow() {
+        PrimaryHandoff::Walking { leaving, .. } => *leaving,
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
+            panic!("no pass in progress: {other:?}")
+        }
+    }
+}
+
+/// A handoff is a view change through the partition I/O lane. It starts as
+/// many per tick as a failover casts votes, and it holds as many in flight as
+/// a failover holds view changes.
+#[compio::test]
+async fn given_more_led_groups_than_the_limits_when_handing_off_should_pace_the_pass() {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let namespaces: Vec<_> = (0..crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX + 2)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    for &namespace in &namespaces {
+        insert_led_partition(&shard, namespace);
+    }
+    // No pump serves the partition I/O here, so each transfer stays deferred.
+    let deferred = || {
+        namespaces
+            .iter()
+            .filter(|namespace| {
+                partitions
+                    .get_by_ns(namespace)
+                    .is_some_and(IggyPartition::primary_transfer_pending)
+            })
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert!(!shard.primary_handoff_pending());
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    assert_eq!(
+        deferred().len(),
+        crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX,
+        "handoffs that one tick starts"
+    );
+
+    for _ in 0..namespaces.len() {
+        shard.tick_primary_handoff();
+    }
+    assert_eq!(
+        deferred().len(),
+        crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+        "handoffs in flight at the limit"
+    );
+    assert!(shard.primary_handoff_pending());
+
+    partitions.remove(&deferred()[0]).unwrap();
+    sweep_partitions(&shard).await;
+    shard.tick_primary_handoff();
+    assert_eq!(
+        deferred().len(),
+        crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+        "one handoff ended, so the pass starts one more"
+    );
+}
+
+/// View changes that a peer or a failover started load the same I/O lane, so
+/// they count against the limit of the pass.
+#[compio::test]
+async fn given_view_changes_at_the_inflight_limit_when_handing_off_should_hold_the_pass_until_one_ends()
+ {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let led = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, led);
+    let changing: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    for &namespace in &changing {
+        insert_led_partition(&shard, namespace);
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert!(!consensus.request_primary_transfer(0, TARGET).is_empty());
+    }
+    let deferred = || {
+        partitions
+            .get_by_ns(&led)
+            .unwrap()
+            .primary_transfer_pending()
+    };
+
+    sweep_partitions(&shard).await;
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    assert!(!deferred(), "the shard holds view changes at the limit");
+    assert!(shard.primary_handoff_pending());
+
+    partitions.remove(&changing[0]).unwrap();
+    sweep_partitions(&shard).await;
+    shard.tick_primary_handoff();
+    assert!(deferred(), "one view change ended");
+}
+
+/// Grants of the coordinator arrive between two ticks, so the pass must count
+/// them before it starts more.
+#[compio::test]
+async fn given_grants_up_to_the_inflight_limit_since_the_last_tick_when_the_shard_ticks_should_start_no_handoff()
+ {
+    const GRANTS: usize = crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let led = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, led);
+    let granted: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    let grant = |namespace: &IggyNamespace| {
+        insert_led_partition(&shard, *namespace);
+        let partition = partitions.get_mut_by_ns(namespace).unwrap();
+        let request = PreparedPrimaryTransfer {
+            created_revision: partition.created_revision(),
+            configuration_epoch: partition.consensus().configuration_epoch(),
+            expected_view: partition.consensus().view(),
+            target: TARGET,
+            expires_at: shard.bus.monotonic_now() + GRANT_TIMEOUT,
+        };
+        assert!(partition.defer_primary_transfer(request));
+    };
+    let (before, since) = granted.split_at(granted.len() - GRANTS);
+    before.iter().for_each(grant);
+    sweep_partitions(&shard).await;
+    since.iter().for_each(grant);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    sweep_partitions(&shard).await;
+
+    assert!(shard.primary_handoff_pending());
+    assert!(
+        !partitions
+            .get_by_ns(&led)
+            .unwrap()
+            .primary_transfer_pending()
+    );
+}
+
+/// A view change whose target never answers outlives its status timeout. It
+/// then waits for its peers, not for the I/O lane, so it stops holding the pass.
+#[compio::test]
+async fn given_view_changes_stalled_past_their_status_timeout_when_handing_off_should_start_the_pass()
+ {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let led = IggyNamespace::new(1, 1, 0);
+    let stalled: Vec<_> = (1..=crate::PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(1, 1, partition_id))
+        .collect();
+    for &namespace in &stalled {
+        insert_led_partition(&shard, namespace);
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert!(!consensus.request_primary_transfer(0, TARGET).is_empty());
+    }
+    for _ in 0..TimeoutManager::VIEW_CHANGE_STATUS_TICKS {
+        partitions.tick_clock().advance();
+    }
+    for namespace in &stalled {
+        let consensus = partitions.get_by_ns(namespace).unwrap().consensus();
+        let _ = consensus.tick(PlaneKind::Partitions);
+        assert_eq!(consensus.status(), Status::ViewChange);
+    }
+
+    sweep_partitions(&shard).await;
+    insert_led_partition(&shard, led);
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+
+    assert!(
+        partitions
+            .get_by_ns(&led)
+            .unwrap()
+            .primary_transfer_pending()
+    );
+}
+
+/// One partition tick of this shard, whose frames reach no peer.
+async fn sweep_partitions(shard: &TestShard) {
+    shard.bus.disconnected.set(true);
+    assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+    shard.bus.disconnected.set(false);
+}
+
+/// Partitions each node took from the pass in progress.
+fn handoffs_given(shard: &TestShard) -> [u32; HANDOFF_NODES] {
+    match &*shard.primary_handoff.borrow() {
+        PrimaryHandoff::Walking { given, .. } => **given,
+        other @ (PrimaryHandoff::Off | PrimaryHandoff::Done | PrimaryHandoff::Shed { .. }) => {
+            panic!("no pass in progress: {other:?}")
+        }
+    }
+}
+
+/// Every partition on this shard sends its next heartbeat, and each node of
+/// `nodes` answers it with the reply `flags`, as a backup in normal status
+/// does.
+pub(super) fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
+    static HEARTBEAT: AtomicU64 = AtomicU64::new(1);
+    let heartbeat = HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+    shard.note_heartbeats_sent(&heartbeats(shard, heartbeat));
+    for &node in nodes {
+        reply_to_heartbeat(shard, node, heartbeat, flags);
+    }
+}
+
+/// The heartbeat numbered `heartbeat` of every partition on this shard.
+fn heartbeats(shard: &TestShard, heartbeat: u64) -> Vec<QueuedCommit> {
+    let partitions = shard.plane.partitions();
+    partitions
+        .namespaces()
+        .filter_map(|namespace| partitions.get_by_ns(namespace))
+        .map(|partition| {
+            let consensus = partition.consensus();
+            QueuedCommit {
+                entry: CommitEntry::new(
+                    consensus.group(),
+                    consensus.partition_incarnation(),
+                    consensus.view(),
+                    0,
+                    heartbeat,
+                    HeartbeatState::Eager,
+                    consensus.replica(),
+                    consensus.configuration_epoch(),
+                ),
+                member: 1,
+            }
+        })
+        .collect()
+}
+
+/// The reply of `node` to the heartbeat `heartbeat` of every partition on this
+/// shard arrives.
+fn reply_to_heartbeat(shard: &TestShard, node: u8, heartbeat: u64, flags: u8) {
+    let partitions = shard.plane.partitions();
+    let entries: Vec<_> = partitions
+        .namespaces()
+        .filter_map(|namespace| partitions.get_by_ns(namespace))
+        .map(IggyPartition::consensus)
+        .filter_map(|consensus| {
+            let mut entry = CommitReplyEntry::new(
+                consensus.group(),
+                consensus.partition_incarnation(),
+                consensus.view(),
+                heartbeat,
+                consensus.members().member(node)?,
+                0,
+            );
+            entry.flags = flags;
+            Some(entry)
+        })
+        .collect();
+    let batch = encode_commit_reply_batch(CLUSTER, node, &entries).expect("reply batch");
+    shard.on_commit_reply(&batch);
+}
+
+/// A reply says whether its sender took the partition when the heartbeat it
+/// answers arrived. One from before the pass says nothing about now, and an
+/// old one can arrive after a newer one.
+#[compio::test]
+async fn given_replies_to_old_heartbeats_when_handing_off_should_wait_for_one_to_a_heartbeat_of_the_pass()
+ {
+    const BEFORE_THE_PASS: u64 = 5;
+    const FIRST_OF_THE_PASS: u64 = 6;
+    const SECOND_OF_THE_PASS: u64 = 7;
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let send = async |heartbeat| {
+        shard.shard_ticks.set(shard.shard_ticks.get() + 1);
+        for queued in heartbeats(&shard, heartbeat) {
+            shard.commit_outbox.push(CLUSTER, 0, TARGET, queued);
+        }
+        shard.bus.disconnected.set(true);
+        shard.flush_commit_outbox().await;
+        shard.bus.disconnected.set(false);
+    };
+    let handed_off = || {
+        shard.tick_primary_handoff();
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        partition.primary_transfer_pending()
+    };
+    shard.bus.links_down.set(1 << SOURCE);
+
+    send(BEFORE_THE_PASS).await;
+    shard.begin_primary_handoff();
+    reply_to_heartbeat(&shard, TARGET, BEFORE_THE_PASS, 0);
+    assert!(!handed_off(), "the reply is from before the pass");
+
+    send(FIRST_OF_THE_PASS).await;
+    reply_to_heartbeat(&shard, TARGET, BEFORE_THE_PASS, 0);
+    assert!(!handed_off(), "the reply still is from before the pass");
+
+    send(SECOND_OF_THE_PASS).await;
+    let leaving = CommitReplyEntry::LEAVING;
+    reply_to_heartbeat(&shard, TARGET, SECOND_OF_THE_PASS, leaving);
+    reply_to_heartbeat(&shard, TARGET, FIRST_OF_THE_PASS, 0);
+    assert!(!handed_off(), "the target turned it down since");
+
+    reply_to_heartbeat(&shard, TARGET, SECOND_OF_THE_PASS + 1, 0);
+    assert!(handed_off());
+}
+
+/// The ticks a pass waits for a member in sync to answer a heartbeat of the
+/// partition `namespace`.
+fn heartbeat_answer_wait(shard: &TestShard, namespace: IggyNamespace) -> u64 {
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    heartbeat_answer_ticks(consensus.heartbeat_schedule())
+}
+
+/// A replica in storage recovery answers flagged or not at all, and so does a
+/// node that restarted before it opened the partition. Its acknowledgements
+/// from before the restart keep it in sync, so only a clean answer since the
+/// pass began makes a member a target.
+#[test]
+fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never_pick_it() {
+    for (case, clean, flagged, flag) in [
+        ("no answer", &[SOURCE][..], &[][..], 0),
+        (
+            "an answer in storage recovery",
+            &[SOURCE],
+            &[TARGET],
+            CommitReplyEntry::STORAGE_RECOVERING,
+        ),
+        (
+            "a leaving voter",
+            &[SOURCE, TARGET],
+            &[TARGET],
+            CommitReplyEntry::LEAVING,
+        ),
+        (
+            "a later answer in storage recovery",
+            &[SOURCE, TARGET],
+            &[TARGET],
+            CommitReplyEntry::STORAGE_RECOVERING,
+        ),
+    ] {
+        let (shard, _inbox) = owner();
+        for partition_id in 0..crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX {
+            insert_led_partition(&shard, IggyNamespace::new(1, 1, partition_id));
+        }
+        let wait = heartbeat_answer_wait(&shard, IggyNamespace::new(1, 1, 0));
+        let partitions = shard.plane.partitions();
+
+        shard.begin_primary_handoff();
+        answer_heartbeats(&shard, clean, 0);
+        answer_heartbeats(&shard, flagged, flag);
+        for tick in 0..=wait {
+            shard.tick_primary_handoff();
+            assert_eq!(
+                handoffs_given(&shard)[usize::from(TARGET)],
+                0,
+                "a member with {case} took a partition on tick {tick}"
+            );
+            partitions.tick_clock().advance();
+        }
+
+        let mut given = [0; HANDOFF_NODES];
+        given[usize::from(SOURCE)] =
+            u32::try_from(crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX).unwrap();
+        assert_eq!(handoffs_given(&shard), given, "{case}");
+    }
+}
+
+/// The pass waits for the partition whose peers may answer last.
+#[test]
+fn given_partitions_with_different_heartbeat_intervals_when_a_member_does_not_answer_should_wait_for_the_longest()
+ {
+    let (shard, _inbox) = owner();
+    let partitions = shard.plane.partitions();
+    let [short, long] = [0, 1].map(|partition_id| IggyNamespace::new(1, 1, partition_id));
+    for namespace in [short, long] {
+        insert_led_partition(&shard, namespace);
+    }
+    let consensus = partitions.get_by_ns(&long).unwrap().consensus();
+    let schedule = consensus.heartbeat_schedule();
+    consensus.set_heartbeat_schedule(HeartbeatSchedule {
+        idle_interval_ticks: 2 * schedule.idle_interval_ticks,
+        ..schedule
+    });
+    let wait = heartbeat_answer_wait(&shard, long);
+    assert!(wait > heartbeat_answer_wait(&shard, short));
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE], 0);
+    for tick in 0..wait {
+        shard.tick_primary_handoff();
+        assert_eq!(
+            handoffs_given(&shard),
+            [0; HANDOFF_NODES],
+            "a handoff on tick {tick}"
+        );
+        partitions.tick_clock().advance();
+    }
+    shard.tick_primary_handoff();
+
+    assert_eq!(handoffs_given(&shard)[usize::from(SOURCE)], 2);
+}
+
+/// A handoff to the only member left would hold its view change until the
+/// status timeout while that member probes for its view. The pass hands off
+/// nothing and ends once the member had the time to answer.
+#[test]
+fn given_only_a_member_that_answers_no_heartbeat_when_handing_off_should_end_the_pass_without_a_handoff()
+ {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.bus.links_down.set(1 << SOURCE);
+    let wait = heartbeat_answer_wait(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let transfer_pending = || {
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .primary_transfer_pending()
+    };
+
+    shard.begin_primary_handoff();
+    for tick in 0..wait {
+        shard.tick_primary_handoff();
+        assert!(!transfer_pending(), "handed off on tick {tick}");
+        assert!(shard.primary_handoff_pending(), "ended on tick {tick}");
+        partitions.tick_clock().advance();
+    }
+    shard.tick_primary_handoff();
+
+    assert!(!transfer_pending());
+    assert!(!shard.primary_handoff_pending());
+}
+
+/// Nodes that stop together still acknowledge heartbeats while declining handoff.
+#[compio::test]
+async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_the_leaving_flag() {
+    const SOURCE_VIEW: u32 = 1;
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_partition(&shard, namespace, SOURCE_VIEW);
+    let partition_incarnation = shard
+        .plane
+        .partitions()
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .partition_incarnation();
+    let heartbeat = |timestamp_monotonic| {
+        let entry = CommitEntry::new(
+            namespace.inner(),
+            partition_incarnation,
+            SOURCE_VIEW,
+            0,
+            timestamp_monotonic,
+            HeartbeatState::Busy,
+            SOURCE,
+            0,
+        );
+        MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[entry]).expect("batch"))
+    };
+
+    shard.dispatch_message(heartbeat(1), None).await;
+    assert!(
+        shard.reply_outbox.take().is_some(),
+        "a node that stays answers"
+    );
+
+    shard.begin_primary_handoff();
+    shard.dispatch_message(heartbeat(2), None).await;
+    let replies = shard
+        .reply_outbox
+        .take()
+        .expect("a leaving node still answers");
+    let entries = &replies.peers[&SOURCE];
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].flags & CommitReplyEntry::LEAVING,
+        CommitReplyEntry::LEAVING
+    );
+    assert!(!entries[0].acks_fenced());
+}
+
+/// A backup declines the handoff of a partition that it could not lead at
+/// once: one whose known commits it lacks or repairs, one it did not keep up
+/// with lately, and on primary probation one that saw no traffic. A commit
+/// that it holds and has yet to apply is no reason.
+#[compio::test]
+async fn given_a_partition_this_node_did_not_keep_up_with_when_a_primary_heartbeats_should_reply_with_the_leaving_flag()
+ {
+    const SOURCE_VIEW: u32 = 1;
+    for (case, commit, declines) in [
+        ("kept up", 0, false),
+        ("commit held", 1, false),
+        ("commit missing", 1, true),
+        ("repairing", 0, true),
+        ("state transfer", 0, true),
+        ("repaired lately", 0, true),
+        ("idle on probation", 0, true),
+        ("traffic on probation", 0, false),
+    ] {
+        let (shard, _inbox) = owner();
+        // The reply leaves through the outbox, and the bus of these tests
+        // takes rebalance frames only.
+        shard.bus.disconnected.set(true);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        insert_partition(&shard, namespace, SOURCE_VIEW);
+        let partitions = shard.plane.partitions();
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        let now = shard.bus.monotonic_now();
+        match case {
+            "kept up" | "commit missing" => {}
+            "commit held" => journal_prepare(partition, namespace, commit).await,
+            "repairing" => partition.set_repair(Some(partitions::RepairSession {
+                nonce: NONCE,
+                view: SOURCE_VIEW,
+                from_op: 1,
+                commit_to_op: 1,
+                fetch_to_op: 1,
+                floor: None,
+                peer: SOURCE,
+                idle_ticks: 0,
+                floor_pulled_from: 0,
+                requested_from: Some(1),
+            })),
+            "state transfer" => partition.consensus().begin_state_transfer_await(),
+            "repaired lately" => {
+                partition.catch_up.observe(
+                    now.checked_sub(STABLE_INTERVAL / 2).unwrap(),
+                    0,
+                    0,
+                    true,
+                );
+            }
+            "idle on probation" => shard.note_primary_lost(namespace, SOURCE_VIEW),
+            "traffic on probation" => {
+                shard.note_primary_lost(namespace, SOURCE_VIEW);
+                apply_traffic_until_now(partition);
+            }
+            _ => unreachable!(),
+        }
+        let entry = CommitEntry::new(
+            namespace.inner(),
+            partition.consensus().partition_incarnation(),
+            SOURCE_VIEW,
+            commit,
+            1,
+            HeartbeatState::Busy,
+            SOURCE,
+            0,
+        );
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[entry]).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let entries = &replies.peers[&SOURCE];
+        assert_eq!(entries.len(), 1, "{case}");
+        assert_eq!(entries[0].leaving(), declines, "{case}");
+    }
+}
+
+/// Hold the prepare `op` of `namespace` without its commit.
+async fn journal_prepare(
+    partition: &IggyPartition<Rc<RecordingBus>>,
+    namespace: IggyNamespace,
+    op: u64,
+) {
+    let prepare = Message::<PrepareHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            header.command = Command::Prepare;
+            header.operation = Operation::SendMessages;
+            header.group = namespace.inner();
+            header.op = op;
+            header.size = u32::try_from(HEADER_SIZE).unwrap();
+        },
+    );
+    partition
+        .log
+        .journal()
+        .inner
+        .append(prepare.into_frozen())
+        .await
+        .unwrap();
+}
+
+/// The node-wide part of the answer is read once for a batch, and each
+/// partition of it still answers for itself.
+#[compio::test]
+async fn given_a_batch_of_heartbeats_when_one_partition_lags_should_decline_only_its_handoff() {
+    const SOURCE_VIEW: u32 = 1;
+    for overloaded in [false, true] {
+        let (shard, _inbox) = owner();
+        let namespaces = [0, 1, 2].map(|partition| IggyNamespace::new(1, 1, partition));
+        let lagging = namespaces[1];
+        for namespace in namespaces {
+            insert_partition(&shard, namespace, SOURCE_VIEW);
+        }
+        let partitions = shard.plane.partitions();
+        partitions.get_by_ns(&lagging).unwrap().catch_up.observe(
+            shard.bus.monotonic_now(),
+            0,
+            0,
+            true,
+        );
+        set_overloaded(&shard, overloaded);
+        let heartbeats = namespaces.map(|namespace| {
+            CommitEntry::new(
+                namespace.inner(),
+                partitions
+                    .get_by_ns(&namespace)
+                    .unwrap()
+                    .consensus()
+                    .partition_incarnation(),
+                SOURCE_VIEW,
+                0,
+                1,
+                HeartbeatState::Busy,
+                SOURCE,
+                0,
+            )
+        });
+
+        shard
+            .dispatch_message(
+                MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &heartbeats).unwrap()),
+                None,
+            )
+            .await;
+
+        let replies = shard.reply_outbox.take().expect("a backup answers");
+        let declined: Vec<_> = replies.peers[&SOURCE]
+            .iter()
+            .filter(|entry| entry.leaving())
+            .map(|entry| IggyNamespace::from_raw(entry.group))
+            .collect();
+        let expected = if overloaded {
+            namespaces.to_vec()
+        } else {
+            vec![lagging]
+        };
+        assert_eq!(declined, expected, "overloaded={overloaded}");
+    }
+}
+
+/// The in-sync mask of a quiet group still names a node that went away after
+/// the last heartbeat of the group. A handoff to it would wait for the status
+/// timeout of its view change.
+#[test]
+fn given_a_member_whose_link_is_down_when_handing_off_should_pick_a_member_that_is_up() {
+    let (shard, _inbox) = owner();
+    for partition_id in 0..crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX {
+        insert_led_partition(&shard, IggyNamespace::new(1, 1, partition_id));
+    }
+    shard.bus.links_down.set(1 << SOURCE);
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+
+    let mut given = [0; HANDOFF_NODES];
+    given[usize::from(TARGET)] =
+        u32::try_from(crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX).unwrap();
+    assert_eq!(handoffs_given(&shard), given);
+}
+
+#[test]
+fn given_no_member_whose_link_is_up_when_handing_off_should_end_the_pass_at_once() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    shard.bus.links_down.set((1 << SOURCE) | (1 << TARGET));
+
+    shard.begin_primary_handoff();
+    shard.tick_primary_handoff();
+
+    assert!(
+        !shard.primary_handoff_pending(),
+        "the last node of a cluster must not wait for a handoff"
+    );
+    let partitions = shard.plane.partitions();
+    assert!(
+        !partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .primary_transfer_pending()
+    );
+}
+
+/// The node waits for the view changes of its own handoffs, so that its bus
+/// does not cut them. It does not wait for one whose next primary went away.
+#[test]
+fn given_a_handoff_in_view_change_when_its_target_goes_away_should_end_the_pass() {
+    let (shard, _inbox) = owner_with_no_metadata_group();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    assert!(!consensus.request_primary_transfer(0, TARGET).is_empty());
+    assert_eq!(consensus.status(), consensus::Status::ViewChange);
+    let now = shard.bus.monotonic_now();
+    shard.bus.now.set(Some(now));
+    *shard.primary_handoff.borrow_mut() = PrimaryHandoff::Walking {
+        shedding: false,
+        remaining: Vec::new(),
+        handed_off: vec![(namespace, now + GRANT_TIMEOUT)],
+        given: Box::new([0; HANDOFF_NODES]),
+        leaving: 0,
+        answers: HeartbeatAnswers::default(),
+        answers_due_at: 0,
+    };
+
+    shard.tick_primary_handoff();
+    assert!(
+        shard.primary_handoff_pending(),
+        "the view change still needs this node"
+    );
+
+    shard.bus.links_down.set(1 << TARGET);
+    shard.tick_primary_handoff();
+    assert!(!shard.primary_handoff_pending());
+}
+
+/// A view change that a peer started ends without this node, and one that
+/// lost its quorum never ends. Neither may hold a stop.
+#[test]
+fn given_a_view_change_that_no_handoff_started_when_handing_off_should_not_wait_for_it() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+    let partitions = shard.plane.partitions();
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    assert!(!consensus.request_primary_transfer(0, TARGET).is_empty());
+
+    shard.begin_primary_handoff();
+    shard.tick_primary_handoff();
+
+    assert!(!shard.primary_handoff_pending());
+}
+
+/// Nodes that stop at the same time would hand their partitions to each other
+/// until the timeout. A primary that gives a group to this node leaves too, so
+/// it gets none.
+#[compio::test]
+async fn given_a_primary_that_gives_a_group_to_this_node_when_handing_off_should_give_that_peer_nothing()
+ {
+    const SOURCE_VIEW: u32 = 1;
+    const OWN_NEXT_VIEW: u32 = 3;
+    let (shard, _inbox) = owner_with_no_metadata_group();
+    for partition_id in 0..crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX {
+        insert_led_partition(&shard, IggyNamespace::new(1, 1, partition_id));
+    }
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+
+    node_1_votes(
+        &shard,
+        IggyNamespace::new(1, 2, 0),
+        SOURCE_VIEW,
+        OWN_NEXT_VIEW,
+    )
+    .await;
+    shard.tick_primary_handoff();
+
+    assert_eq!(peers_taken_for_leaving(&shard), 1 << SOURCE);
+    let mut given = [0; HANDOFF_NODES];
+    given[usize::from(TARGET)] =
+        u32::try_from(crate::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX).unwrap();
+    assert_eq!(handoffs_given(&shard), given);
+}
+
+/// A backup that votes for a view of this node suspects its primary. That
+/// says nothing about the nodes that stay.
+#[compio::test]
+async fn given_a_backup_that_votes_for_a_view_of_this_node_when_handing_off_should_take_no_peer_for_leaving()
+ {
+    const TARGET_VIEW: u32 = 2;
+    const OWN_NEXT_VIEW: u32 = 3;
+    let (shard, _inbox) = owner_with_no_metadata_group();
+    shard.begin_primary_handoff();
+
+    node_1_votes(
+        &shard,
+        IggyNamespace::new(1, 2, 0),
+        TARGET_VIEW,
+        OWN_NEXT_VIEW,
+    )
+    .await;
+
+    assert_eq!(peers_taken_for_leaving(&shard), 0);
+}
+
+/// The coordinator moves primaries between the peers that stay. Such a move
+/// is not a handoff to this node.
+#[compio::test]
+async fn given_a_primary_that_gives_a_group_to_another_peer_when_handing_off_should_take_no_peer_for_leaving()
+ {
+    const SOURCE_VIEW: u32 = 1;
+    const TARGET_NEXT_VIEW: u32 = 2;
+    let (shard, _inbox) = owner_with_no_metadata_group();
+    shard.begin_primary_handoff();
+
+    node_1_votes(
+        &shard,
+        IggyNamespace::new(1, 2, 0),
+        SOURCE_VIEW,
+        TARGET_NEXT_VIEW,
+    )
+    .await;
+
+    assert_eq!(peers_taken_for_leaving(&shard), 0);
+}
+
+/// A handoff waits for the drain of its partition before its view change
+/// starts. A node that stops in between hands off nothing.
+#[test]
+fn given_a_handoff_that_waits_for_its_drain_when_handing_off_should_keep_the_pass() {
+    let (shard, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&shard, namespace);
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    shard.tick_primary_handoff();
+
+    let partitions = shard.plane.partitions();
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    assert!(partition.primary_transfer_pending());
+    assert_eq!(partition.consensus().status(), consensus::Status::Normal);
+    assert!(
+        shard.primary_handoff_pending(),
+        "the drain still needs this node"
+    );
+}
+
+/// A node that leaves takes no primary. The coordinator counts itself out, a
+/// peer answers the metadata probe as not ready, and each partition refuses
+/// its probe, which covers the moves planned before the coordinator knew.
+#[compio::test]
+async fn given_a_node_that_leaves_when_asked_for_readiness_should_refuse() {
+    let (coordinator, _inbox) = owner();
+    coordinator.tick_primary_rebalance().await;
+    assert!(coordinator.primary_rebalance.borrow().eligible[0]);
+    coordinator.begin_primary_handoff();
+    coordinator.tick_primary_rebalance().await;
+    assert!(
+        !coordinator.primary_rebalance.borrow().eligible[0],
+        "the coordinator must plan no move to itself"
+    );
+
+    let (peer, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = peer.plane.metadata().consensus.as_ref().unwrap();
+    let mut probe = probe_header(consensus, NONCE);
+    probe.replica = 0;
+    probe.quorum_age_ns = 0;
+    peer.on_primary_rebalance(probe, Vec::new()).await;
+    assert_eq!(peer.bus.sent.borrow().last().unwrap().1.ready, 1);
+    peer.begin_primary_handoff();
+    probe.nonce += 1;
+    peer.on_primary_rebalance(probe, Vec::new()).await;
+    assert_eq!(
+        peer.bus.sent.borrow().last().unwrap().1.ready,
+        0,
+        "the metadata probe"
+    );
+
+    let (source, _inbox) = owner();
+    let namespace = IggyNamespace::new(1, 1, 0);
+    insert_led_partition(&source, namespace);
+    let consensus = source.plane.metadata().consensus.as_ref().unwrap();
+    let mut capture = probe_header(consensus, NONCE);
+    capture.kind = PrimaryRebalanceKind::SourceProbe;
+    capture.replica = TARGET;
+    capture.namespace = namespace.inner();
+    capture.created_revision = source
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    capture.partition_view = 0;
+    source
+        .on_local_rebalance(LocalRebalance::Capture(capture))
+        .await;
+    assert_eq!(source.bus.sent.borrow().last().unwrap().1.ready, 1);
+    source.begin_primary_handoff();
+    source
+        .on_local_rebalance(LocalRebalance::Capture(capture))
+        .await;
+    assert_eq!(
+        source.bus.sent.borrow().last().unwrap().1.ready,
+        0,
+        "the partition probe"
+    );
+}
+
+/// A target that cannot lead after all holds the view change until the status
+/// timeout. The pass waits for each handoff until one grant after its transfer
+/// expires.
+#[test]
+fn given_a_handoff_that_does_not_end_when_handing_off_should_stop_waiting_after_its_deadline() {
+    let (shard, _inbox) = owner();
+    insert_led_partition(&shard, IggyNamespace::new(1, 1, 0));
+    let start = shard.bus.monotonic_now();
+    shard.bus.now.set(Some(start));
+    let deadline = start + GRANT_TIMEOUT + GRANT_TIMEOUT;
+
+    shard.begin_primary_handoff();
+    answer_heartbeats(&shard, &[SOURCE, TARGET], 0);
+    shard.tick_primary_handoff();
+    // No pump serves the partition I/O here, so the transfer never ends.
+    shard
+        .bus
+        .now
+        .set(Some(deadline.checked_sub(Duration::from_nanos(1)).unwrap()));
+    shard.tick_primary_handoff();
+    assert!(
+        shard.primary_handoff_pending(),
+        "the handoff may still end before its deadline"
+    );
+
+    shard.bus.now.set(Some(deadline));
+    shard.tick_primary_handoff();
+    assert!(!shard.primary_handoff_pending());
+}
+
+/// A group in the view that `replica` leads, as the pass of that node sees it.
+fn group_led_by(replica: u8) -> VsrConsensus<Rc<RecordingBus>> {
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        replica,
+        REPLICAS,
+        0,
+        Rc::new(RecordingBus::default()),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    consensus.set_view(u32::from(replica));
+    consensus.set_log_view(u32::from(replica));
+    consensus
+}
+
+/// The members of a group share its primaries: each handoff goes to the member
+/// that took the fewest so far.
+#[test]
+fn given_groups_to_hand_off_when_picking_targets_should_give_each_member_the_same_number() {
+    let group = group_led_by(0);
+    let mut given = [0; HANDOFF_NODES];
+    let members = 0b0110;
+    for _ in 0..6 {
+        let target = least_given(&group, members, &given).unwrap();
+        given[usize::from(target)] += 1;
+    }
+    assert_eq!(given[..4], [0, 3, 3, 0]);
+    assert_eq!(least_given(&group, 0, &given), None, "no member keeps up");
+}
+
+/// Before the handoff, a stop left each group to an election, which picks the
+/// first member to lead after the current view. A tie keeps that order.
+#[test]
+fn given_a_tie_when_picking_a_target_should_pick_the_member_an_election_would_pick() {
+    let given = [0; HANDOFF_NODES];
+    for (leader, peers, elected) in [(0, 0b110, 1), (1, 0b101, 2), (2, 0b011, 0)] {
+        assert_eq!(
+            least_given(&group_led_by(leader), peers, &given),
+            Some(elected),
+            "a tie in a group that node {leader} leads"
+        );
+    }
+    assert_eq!(
+        least_given(&group_led_by(1), 0b001, &given),
+        Some(0),
+        "the next view of a group may belong to a member that is no target"
+    );
+}
+
+#[test]
+fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_target_readiness() {
+    let (mut partition, probe) = ready_partition(SOURCE);
+    assert!(partition.consensus().is_primary());
+    partition.consensus().advance_commit_max(COMMITTED + 1);
+    assert!(partition_history_ready(&partition, &probe));
+    assert!(!partition_ready(&partition, &probe, false));
+    let request = PreparedPrimaryTransfer {
+        created_revision: probe.created_revision,
+        configuration_epoch: 0,
+        expected_view: PARTITION_VIEW,
+        target: TARGET,
+        expires_at: Instant::now() + GRANT_TIMEOUT,
+    };
+    assert!(partition.defer_primary_transfer(request));
+    assert!(partition.history_is_busy());
+    assert!(partition_history_ready(&partition, &probe));
+    assert!(!partition_ready(&partition, &probe, false));
+}

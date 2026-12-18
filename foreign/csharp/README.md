@@ -28,18 +28,13 @@ The package installation and API examples target server/SDK 0.9.0. For source bu
 from the same checkout. The SDK targets .NET 8 and .NET 10. Repository examples require .NET 10.
 `0.9.0` includes the independent message and consumer-offset durability options.
 
-This checkout uses binary protocol 0.12.3. Servers and applicable SDKs must deploy together. Mixed versions and
-rolling upgrades are unsupported. This checkout requires fresh storage and refuses older data directories
-without modification. `--fresh` deletes existing data in the configured directory.
-See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
-Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the
-parent's identity and proof. A disconnect removes its binding without ending the session. Logout or committed expiry
-ends it. A new session must not replay an unresolved mutation from the old one.
-GetPartitionRoute (105) discovers partition primaries. Commands 14, 103, 104 and 123 are retired.
-Ordinary SDK sends and explicit offset mutations support the configured durability, including the Replicated default.
-Crash-safe send retries require Persisted message durability. Crash-safe explicit offset retries require Persisted
-offset durability and Quorum acknowledgement. Weaker policies can lose data and receipts on a crash. HTTP NoAck's
-202 confirms dispatch, not partition admission or commit, and supplies no recoverable caller receipt.
+This checkout uses binary protocol 0.12.5. Servers and applicable SDKs must deploy together. Mixed versions and rolling upgrades are unsupported. This checkout refuses incompatible data directories without modification. `--fresh` deletes existing data in the configured directory. See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
+
+Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the parent's identity and proof. A disconnect removes its binding without ending the session. Logout or committed expiry ends it. A new session must not replay an unresolved mutation from the old one.
+
+The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes. Commands 14, 103, 104 and 123 are retired.
+
+Ordinary SDK sends and explicit offset mutations support the configured durability, including the Replicated default. Crash-safe send retries require Persisted message durability. Crash-safe explicit offset retries require Persisted offset durability and Quorum acknowledgement. Weaker policies can lose data and receipts on a crash. HTTP NoAck's 202 confirms dispatch, not partition admission or commit, and supplies no recoverable caller receipt.
 
 ### Supported Protocols
 
@@ -163,6 +158,16 @@ the previous caller session fail as unauthenticated. Possibly applied writes ret
 An automatic sign-in rejected with an older password snapshot retries a newer password committed
 by the same caller session.
 
+`DisconnectAsync` closes the TCP connection without a sign-out, as a lost network does. The client also
+drops its session, and the server keeps that session until it expires. The client forgets each write
+whose outcome is unknown. Then `ResolveOperationAsync` of such a write throws
+`VsrOperationNotRetainedException`, so resolve or abandon those writes before the disconnect. A
+committing read in flight ends with an unknown outcome and keeps its partition blocked until
+`AbandonOperationAsync`. `ConnectAsync` opens the client again. With credentials from its last sign-in
+or from `AutoLoginSettings`, `ConnectAsync` also signs in. A sign-in after that signs out of that
+session and opens another one. So call `LoginUserAsync` after `ConnectAsync` only for a client without
+credentials, as after `LogoutUserAsync`. Over HTTP, `DisconnectAsync` does nothing.
+
 ### Connection String
 
 A TCP client can also be created from the connection string format shared with the other SDKs. The
@@ -249,8 +254,8 @@ await client.ConnectAsync();
   fails with `Unauthenticated` and the client signs in again. Otherwise the session, its retained operations and
   its consumer-group memberships stay.
   With server 0.10.1-edge.2, a password change keeps only the binary session that submitted it. A valid PAT can open a new session after a password change. Deleting or expiring it ends access for sessions opened with it.
-  A terminal BindSession refusal (`Unauthenticated` or `StaleClient`) permits a fresh login. A transient refusal
-  retains the identity while that replica's background reconnect retries the bind. An unresolved mutation
+  A terminal BindSession refusal (`Unauthenticated` or `StaleClient`) permits a fresh login. On a transient refusal,
+  the client retries the bind on the same connection until the request deadline. An unresolved mutation
   cannot be replayed under a fresh session. The older 0.9.0 connection-lifetime rule does not apply to this checkout.
 - **Replica links are independent.** The client proactively opens one shared session link per roster replica.
   Calls use the advertised metadata or partition primary. Replies are matched by request id, so concurrent
@@ -317,8 +322,8 @@ by incarnation and partition id, including requests using different names for th
   A `ResolveOperationAsync` that is still running is not canceled and keeps the lane until it ends, so later
   mutations of the lane still wait behind its replay.
   `VsrOperationNotRetainedException` means that no replay proved the outcome
-  before a session reset, such as logout or session replacement, or an abandon. A proved outcome that aged
-  out also causes it. It never proves non-commit and never authorizes an automatic fresh resend.
+  before a session reset, such as logout, `DisconnectAsync` or session replacement, or an abandon. A proved
+  outcome that aged out also causes it. It never proves non-commit and never authorizes an automatic fresh resend.
 
 Auto-commit and `Next` polls, offset stores and offset deletes also share a progress lane per partition. Stores
 and deletes hold both lanes of their partition, and sends hold only the partition lane, so a poll that waits on the
@@ -983,6 +988,12 @@ Get cluster metadata and node information:
 
 ```c#
 var metadata = await client.GetClusterMetadataAsync();
+```
+
+Get the name, geo origin and id of the cluster, to check which cluster the client reached:
+
+```c#
+var identity = await client.GetClusterIdentityAsync();
 ```
 
 ### Server Statistics

@@ -215,6 +215,12 @@ cargo install prek
 prek install
 ```
 
+Install cargo-deny for the Rust dependency policy pre-push hook:
+
+```bash
+cargo install cargo-deny --version 0.22.0 --locked
+```
+
 The hooks require **bash >= 4.2** and refuse to run on anything older. Every current
 Linux distribution already satisfies this.
 
@@ -303,7 +309,10 @@ ready, sets `S-waiting-on-review`. A "Request changes" review sets
 `S-waiting-on-author`, and so does a `/skill` bot review with findings for the
 author. Closing a PR, or converting it to a draft, clears both. GitHub skips
 the lifecycle workflow on a PR with merge conflicts, so there these labels
-catch up on a schedule instead of straight away.
+catch up on a schedule instead of straight away. On a PR opened by a
+first-time contributor, GitHub holds the workflows until a maintainer
+approves them. Until then these labels catch up on the same schedule, and a
+review, from anyone, moves no label and does not clear `S-stale`.
 
 When a PR is opened, including a draft, `PR Triage Apply` checks its author once.
 It adds `Prolific Author` if a human author opened PRs in more than 20 visible

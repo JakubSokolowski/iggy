@@ -22,9 +22,9 @@
 
 use std::fmt::{self, Write as _};
 
+use aws_lc_rs::{digest, hmac};
 use chrono::{DateTime, Utc};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use ring::{digest, hmac};
 
 /// The payload hash of a body that the signature does not cover. A streamed
 /// body goes out before its hash is known.
@@ -44,14 +44,17 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
 /// An S3 path is encoded once and keeps `/` between the segments of a key.
 const PATH: &AsciiSet = &UNRESERVED.remove(b'/');
 
-const SERVICE: &str = "s3";
+/// The service name that S3 requests are signed for.
+pub const S3_SERVICE: &str = "s3";
 
 /// The keys that sign the requests of an S3 store.
 ///
 /// `Debug` shows no value, so the keys never reach a log line.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
+    /// The public id of the key, which each request names.
     pub access_key_id: String,
+    /// The secret key, which derives the signing key and is never sent.
     pub secret_access_key: String,
     /// The token of temporary credentials, which the store checks together
     /// with the keys.
@@ -113,11 +116,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(digest::digest(&digest::SHA256, data))
 }
 
-/// The `Authorization` header of `request` in `region`. `time` is the one
-/// that `x-amz-date` carries.
+/// The `Authorization` header of `request` to `service` in `region`. `time`
+/// is the one that `x-amz-date` carries.
 pub fn authorization(
     request: &SigningRequest<'_>,
     credentials: &Credentials,
+    service: &str,
     region: &str,
     time: DateTime<Utc>,
 ) -> String {
@@ -137,25 +141,25 @@ pub fn authorization(
     let mut canonical_headers = String::new();
     for (name, value) in &headers {
         // Writing to a `String` cannot fail.
-        let _ = writeln!(canonical_headers, "{name}:{value}");
+        let _: Option<()> = writeln!(canonical_headers, "{name}:{value}").ok();
     }
     let canonical_request = format!(
         "{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}",
         request.method, request.path, request.query, request.payload_sha256
     );
-    let scope = format!("{date}/{region}/{SERVICE}/aws4_request");
+    let scope = format!("{date}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
-    let signing_key = [region, SERVICE, "aws4_request"].iter().fold(
+    let signing_key = [region, service, "aws4_request"].iter().fold(
         hmac_sha256(
             format!("AWS4{}", credentials.secret_access_key).as_bytes(),
             date.as_bytes(),
         ),
-        |key, part| hmac_sha256(&key, part.as_bytes()),
+        |key, part| hmac_sha256(key.as_ref(), part.as_bytes()),
     );
-    let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+    let signature = hex::encode(hmac_sha256(signing_key.as_ref(), string_to_sign.as_bytes()));
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, \
          Signature={signature}",
@@ -163,10 +167,8 @@ pub fn authorization(
     )
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
-        .as_ref()
-        .to_vec()
 }
 
 /// A header value with its runs of whitespace folded into one space, as the
@@ -222,6 +224,7 @@ mod tests {
                 payload_sha256: payload,
             },
             &example_credentials(),
+            S3_SERVICE,
             "us-east-1",
             example_time(),
         )
@@ -287,6 +290,44 @@ mod tests {
         assert_eq!(
             signature(&authorization),
             "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        );
+    }
+
+    /// `post-x-www-form-urlencoded` of the AWS Signature Version 4 test
+    /// suite, which signs for a service other than S3.
+    #[test]
+    fn given_aws_suite_form_post_when_signing_for_another_service_should_match_published_signature()
+    {
+        let credentials = Credentials {
+            access_key_id: "AKIDEXAMPLE".to_owned(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_owned(),
+            session_token: None,
+        };
+        let headers = headers(&[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("host", "example.amazonaws.com"),
+            ("x-amz-date", "20150830T123600Z"),
+        ]);
+
+        let authorization = authorization(
+            &SigningRequest {
+                method: "POST",
+                path: "/",
+                query: "",
+                headers: &headers,
+                payload_sha256: &sha256_hex(b"Param1=value1"),
+            },
+            &credentials,
+            "service",
+            "us-east-1",
+            Utc.with_ymd_and_hms(2015, 8, 30, 12, 36, 0).unwrap(),
+        );
+
+        assert_eq!(
+            authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-date, \
+             Signature=ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
         );
     }
 

@@ -23,7 +23,7 @@ The implementation includes:
 - client sessions, request fencing, and duplicate detection
 - replica authentication and optional TLS
 - leader redirection in the client SDKs
-- deterministic simulation and cross-SDK BDD coverage
+- deterministic simulation and a cross-SDK conformance suite
 
 The main components are:
 
@@ -54,13 +54,17 @@ VSR uses three main flows:
 
 1. **Normal operation**: the primary assigns an operation number, sends `Prepare`, and commits after a quorum sends `PrepareOk`.
 2. **View change**: replicas exchange `StartViewChange` and `DoViewChange`, then the new primary sends `StartView`.
-3. **Recovery**: a restarted or lagging replica requests the current view and repairs missing WAL ranges before serving current state.
+3. **Recovery**: a restarted or lagging replica requests the current view and repairs missing WAL ranges before serving current state. See [voter restart and quorum requirements](/docs/server/upgrading#release-compatibility).
 
-Three replicas tolerate one unavailable replica. Five tolerate two. Larger groups use a capped replication quorum and a growing view-change quorum, so the usual `2f + 1` rule does not apply to every group size. See [Cluster durability](/docs/clustering/durability#what-an-acknowledgement-means) for the quorum rules. Use **at least three replicas** for one-node fault tolerance. A two-node cluster is useful for development, but it **cannot make progress** after either node fails.
+A replica that sent a `DoViewChange` for a view acknowledges nothing in a lower view, even if that view change never completed. Such a replica flags its heartbeat replies, and the primary does not count a flagged reply toward its heartbeat quorum. It steps down once the replicas that can acknowledge fall short of a write quorum, and the next view change lifts the restriction.
+
+Three replicas tolerate one unavailable replica, and a voter still recovering after a restart counts as unavailable. Five tolerate two.
+
+Larger groups use a capped replication quorum and a growing view-change quorum, so the usual `2f + 1` rule does not apply to every group size. See [Cluster durability](/docs/clustering/durability#what-an-acknowledgement-means) for the quorum rules. Use **at least three replicas** for one-node fault tolerance. A two-node cluster is useful for development, but it **cannot make progress** after either node fails.
 
 ## Wire protocol and SDKs
 
-VSR framing is the *only binary* wire protocol, used by TCP, QUIC, and WebSocket connections. HTTP uses the REST API. Every SDK (Rust, Go, Java, C#, C++, Node.js, Python, PHP, Swift) speaks it, and every BDD suite runs against the clustered-capable `iggy-server`. Binary clients built before the VSR migration **cannot talk to current servers**.
+VSR framing is the *only binary* wire protocol, used by TCP, QUIC, and WebSocket connections. HTTP uses the REST API. Every SDK (Rust, Go, Java, C#, C++, Node.js, Python, PHP, Swift) speaks it, and the conformance suite runs every SDK against the clustered-capable `iggy-server`. Binary clients built before the VSR migration **cannot talk to current servers**.
 
 The Rust SDK needs no feature flags. Depend on the published crate:
 

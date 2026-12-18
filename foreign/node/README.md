@@ -22,7 +22,7 @@ note: previous works on node.js http client has been moved to [iggy-node-http-cl
 npm i --save apache-iggy@edge
 ```
 
-This SDK uses binary client protocol 0.12.3. Server 0.10.1-edge.2 accepts that protocol and requires fresh storage with marker `IGGY-TIERED-SEGMENT-CHAIN-2`. For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
+This SDK uses binary client protocol 0.12.5. Server 0.10.1-edge.4 accepts that protocol. Its current build uses storage marker `IGGY-METADATA-SEGMENTS-1` and takes over data directories marked `IGGY-REVISION-CHECKSUMS-1` or `IGGY-TIERED-SEGMENT-CHAIN-2`. Any older marker requires fresh storage, see [Upgrading](../../core/server/README.md#upgrading). For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
 
 ## basic usage
 
@@ -82,16 +82,15 @@ captures the route context and can refresh history once after error 87. Other
 explicit contexts return that error. A new call can capture newer metadata
 progress.
 
-Route discovery uses command 105. Sends, polls and offset reads/writes use the
-partition primary. Other commands use the metadata primary. One logical client
-owns a shared session, a monotonic request counter and one multiplexed link per
-replica. Healthy links survive primary changes. Each link dials the address
-that its node advertises in the cluster roster. With a one-node roster, the
-link dials the configured endpoint instead. A single node behind a port
-mapping or a port-forward thus stays reachable. The legacy `poolSize` option
-accepts only one logical client. It does not limit replica links or concurrency.
-The public `Client._pool` property has been removed. Applications should use the
-client methods directly. The client owns its replica connections.
+The client uses `GetPartitionEpochRoute` (command 110) when it negotiates epoch routing. With protocol 0.12.3, it uses `GetPartitionRoute` (command 105) for static routes.
+
+Sends, polls and offset reads/writes use the partition primary. Other commands use the metadata primary. One logical client owns a shared session, a monotonic request counter and one multiplexed link per replica. Healthy links survive primary changes.
+
+The client uses the configured endpoint while every roster names the same single replica. This keeps a node behind a port mapping reachable. After seeing multiple replicas or a different replica ID, the client uses advertised addresses even if the cluster shrinks to one node.
+
+`client.getConnectionInfo()` returns the transport and the address of the metadata primary once the roster names it, and the configured endpoint before that.
+
+The legacy `poolSize` option accepts only one logical client. It does not limit replica links or concurrency. The public `Client._pool` property has been removed. Applications should use the client methods directly. The client owns its replica connections.
 
 A backup replica can miss a stream, topic or partition that the metadata primary
 already created. When such a replica replies "not found" (error 1009, 1010,
@@ -117,15 +116,25 @@ Explicit relogin logs out the previous session first.
 The client signs in by itself as the last sign-in of the caller, or with the
 configured `credentials` while the caller never signed in. After a logout, or
 after the server refuses those credentials, it does not sign in by itself, and
-a call fails with status 40 until the caller signs in again. A sign-in or
-logout of the caller ends each earlier call that has to wait for a new session:
+a call fails with status 40 until the caller signs in again. A sign-in, logout
+or disconnect of the caller ends each earlier call that has to wait for a new session:
 with status 40 if it sent nothing, or with `OperationUncertainError` if its
 outcome is unknown. A Next poll that commits nothing, which has no operation ID, ends with status 57 instead, and an auto-commit poll ends with `FetchProgressUncertainError` (see below). A typed send, a group poll and a whole-list read can send more than one
-command. If the caller signs in or logs out before the next command of such a
+command. If the caller signs in, logs out or disconnects before the next command of such a
 call, the call fails with status 40. Only a call that waits for the client's own sign-in goes on
 under the new session. If the server refuses that sign-in, the call fails with
 status 40, and its `cause` holds the refusal. A call whose deadline ends while
 it waits for a session fails with status 58. So does a call that replicas refuse with 89 until its deadline.
+
+`client.disconnect()` closes every link and ends the session, and keeps the
+client, as `disconnect` of the Rust SDK does. A sign-in that still runs fails
+with status 40. No later session can replay a write, so a write with an unknown
+outcome leaves the client: `resolveOperation` fails, and its lane is free. A
+committing read with an unknown outcome blocks its partition until
+`abandonOperation`. The next call signs in again as the last sign-in of the
+caller, unless the disconnect ended that sign-in. `client.connect()` dials the
+configured endpoint at once and does not sign in. The next sign-in uses that
+link. `destroy()` ends the client instead.
 
 A reply with status 30 (`StaleClient`) says that the server no longer attaches
 the link to the session. This happens, for example, after the user was deleted
@@ -281,7 +290,9 @@ try {
   same way. So neither blocks a later metadata write of the client. When the
   join of `open()` has an unknown outcome, `open()` releases it in the client
   and fails with it, so a later `open()` can join. A join that landed anyway
-  keeps its member in the group until the session ends.
+  keeps its member in the group until the session ends. A group that does not
+  exist fails `open()` with 5003 (`ConsumerGroupNameNotFound`), as in the Rust
+  SDK.
 - `next()` returns one batch of one partition, never empty. A `ReadError`
   names the partition of an error, or none for an error of the whole reader,
   and the reader retries by itself. Error 87 stops a partition until `seek`
@@ -435,7 +446,8 @@ await consumer.shutdown();
 
 - `client.consumerGroup` creates the group when it is missing and joins it.
   When that create has an unknown outcome, the call releases it in the client
-  and fails with it. `client.consumer` reads the given `partitions` under the
+  and fails with it. With `createGroup: false` it only joins, and a missing
+  group fails with 5003 (`ConsumerGroupNameNotFound`). `client.consumer` reads the given `partitions` under the
   consumer `name`.
 - Under `CommitAfter.Processing` a message counts once the iterator is read
   again or its handler returns. A handler that throws ends `consume` with its
@@ -524,7 +536,7 @@ deadline. After uncertainty, only committed-result proof can release the lane.
 
 An auto-commit poll (100/106) or a committing fetch (109) with an unknown outcome throws `FetchProgressUncertainError` (local code 14010) and retains progress blocks for every affected partition history. Its `operationId` is a client-lifetime recovery key, not a server replay receipt. A lost reply, a transport failure after the send, a disconnect or a logout while the call waits leave the outcome unknown.
 
-So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 1009, 1010, 2010, 2011, 3007, 3024, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 3007, 3024 and 5009 for a fetch section.
+So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 96, 1009, 1010, 2010, 2011, 3007, 3024, 4011, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 96, 3007, 3024, 4011 and 5009 for a fetch section.
 
 Later progress polls, fetches, stores and deletes fail with `LaneBlockedError` carrying that ID, the blocked partition and `errorCode` 14009. Stateless reads, `GetOffset` inspection and sends remain available. Reconnect, sign-in and late replies do not clear these blocks.
 
@@ -834,12 +846,9 @@ A query that breaks the request rules, such as a limit outside 1 to 1000 or a ti
 
 ## use sources
 
-Cluster polling uses command 15 (`BindSession`), route discovery 105 and poll
-100. Deferred polls use 106, fetches 109 and their
-cancellation 108.
-Commands 14, 103, 104 and 123 are retired. Pause consumers for the coordinated
-server/SDK upgrade and restart them to rejoin their groups. There is no fallback
-to retired polling commands.
+Cluster polling uses `BindSession` (15) and discovers routes with command 110 for epoch routing or command 105 for protocol 0.12.3. Polls use command 100, deferred polls use 106, fetches use 109 and cancellations use 108.
+
+Commands 14, 103, 104 and 123 are retired. Pause consumers for the coordinated server and SDK upgrade and restart them to rejoin their groups. There is no fallback to retired polling commands.
 
 Stream, topic and user updates use the generic update command 16. The former update commands 35, 204 and 304 are retired.
 
@@ -858,7 +867,7 @@ npm run build
 ### test
 
 note: use env var `IGGY_TCP_ADDRESS="host:port"` to set the server
-address for e2e tests. bdd tests need more variables, see below.
+address for e2e tests.
 
 #### unit tests
 
@@ -876,23 +885,9 @@ The resource options tests also expect the server to run with encryption enabled
 npm run test:e2e
 ```
 
-#### bdd tests
-
-the bdd suite has no defaults and fails when `IGGY_TCP_ADDRESS`,
-`IGGY_ROOT_USERNAME` or `IGGY_ROOT_PASSWORD` is missing. from the repository
-root run
-
-```bash
-./scripts/run-bdd-tests.sh node
-```
-
-the script starts the server and sets every variable, so none of them have to be
-exported by hand. to iterate against a server you started yourself, see
-[src/bdd/README.md](./src/bdd/README.md).
-
 #### run all test
 
-`npm run test` runs unit, bdd and e2e tests suite against an iggy-server at
+`npm run test` runs the unit and e2e test suites against an iggy-server at
 tcp://127.0.0.1:8090, started with the same root credentials
 
 ```bash

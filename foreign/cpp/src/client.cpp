@@ -25,6 +25,16 @@ using detail::RethrowAsIggyException;
 
 namespace {
 
+// cxx has no Option, so the bridge answers a lookup of a resource that does not exist with an
+// empty vector.
+template <typename Value, typename FfiValue>
+std::optional<Value> FoundOrNone(rust::Vec<FfiValue> found, Value (*from_ffi)(FfiValue)) {
+    if (found.empty()) {
+        return std::nullopt;
+    }
+    return from_ffi(std::move(found[0]));
+}
+
 rust::Vec<ffi::HeaderEntry> ToFfiRawOptions(const std::map<std::string, std::string> &raw_options) {
     rust::Vec<ffi::HeaderEntry> ffi_options;
     ffi_options.reserve(raw_options.size());
@@ -165,15 +175,135 @@ IggyBlockingClient IggyBlockingClient::FromConnectionString(std::string connecti
 }
 
 void IggyBlockingClient::Connect() {
-    RethrowAsIggyException([this] { Handle()->connect(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->connect(error_info); });
 }
 
 void IggyBlockingClient::Disconnect() {
-    RethrowAsIggyException([this] { Handle()->disconnect(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->disconnect(error_info); });
 }
 
 void IggyBlockingClient::Shutdown() {
-    RethrowAsIggyException([this] { Handle()->shutdown(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->shutdown(error_info); });
+}
+
+std::string GenerateClusterRequestId() {
+    return RethrowAsIggyException([] { return std::string(ffi::generate_cluster_request_id()); });
+}
+
+JoinGrantSecret GenerateJoinGrantSecret() {
+    return RethrowAsIggyException([] { return JoinGrantSecret(ffi::generate_join_grant_secret()); });
+}
+
+const ffi::JoinGrantSecret &JoinGrantSecret::Handle() const {
+    if (inner_.operator->() == nullptr) {
+        throw IggyException("Join grant secret has been moved");
+    }
+    return *inner_;
+}
+
+std::string JoinGrantSecret::ExposeHex() const {
+    return std::string(Handle().expose_hex());
+}
+
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, const JoinGrantSecret &secret) {
+    return RethrowAsIggyException([&] {
+        return std::string(ffi::derive_join_grant_verifier_from_secret(rust::Str(cluster_id.data(), cluster_id.size()),
+                                                                       secret.Handle()));
+    });
+}
+
+std::string DeriveJoinGrantVerifier(std::string_view cluster_id, std::string_view secret) {
+    return RethrowAsIggyException([&] {
+        return std::string(ffi::derive_join_grant_verifier(rust::Str(cluster_id.data(), cluster_id.size()),
+                                                           rust::Str(secret.data(), secret.size())));
+    });
+}
+
+ClusterIdentity IggyBlockingClient::GetClusterIdentity() {
+    return RethrowAsIggyException(
+        [&](ffi::ErrorInfo &info) { return ClusterIdentity::FromFfi(Handle()->get_cluster_identity(info)); });
+}
+
+ClusterMetadata IggyBlockingClient::GetClusterMetadata() {
+    return RethrowAsIggyException(
+        [&](ffi::ErrorInfo &info) { return ClusterMetadata::FromFfi(Handle()->get_cluster_metadata(info)); });
+}
+
+ClusterMembers IggyBlockingClient::GetClusterMembersPage(const PageQuery &query) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMembers::FromFfi(Handle()->get_cluster_members_page(query.ToFfi(), info));
+    });
+}
+
+ClusterOperation IggyBlockingClient::GetClusterOperation(const ClusterOperationSelector &selector,
+                                                         const PageQuery &query) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterOperation::FromFfi(Handle()->get_cluster_operation(selector.ToFfi(), query.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::AdmitClusterNode(const iggy::AdmitClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->admit_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::CancelClusterOperation(const iggy::CancelClusterOperation &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->cancel_cluster_operation(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::MoveClusterPartition(const iggy::MoveClusterPartition &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->move_cluster_partition(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::EvacuateClusterNode(const iggy::EvacuateClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->evacuate_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::RedistributeClusterNodes(const iggy::RedistributeClusterNodes &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->redistribute_cluster_nodes(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::ReplaceClusterNode(const iggy::ReplaceClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->replace_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::MaintainClusterNode(const iggy::MaintainClusterNode &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->maintain_cluster_node(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::PromoteMetadataVoters(const iggy::PromoteMetadataVoters &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->promote_metadata_voters(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::RemoveMetadataVoter(const iggy::RemoveMetadataVoter &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->remove_metadata_voter(request.ToFfi(), info));
+    });
+}
+
+ClusterMutation IggyBlockingClient::ActivateRelease(const iggy::ActivateRelease &request) {
+    return RethrowAsIggyException([&](ffi::ErrorInfo &info) {
+        return ClusterMutation::FromFfi(Handle()->activate_release(request.ToFfi(), info));
+    });
+}
+
+ConnectionInfo IggyBlockingClient::GetConnectionInfo() {
+    return RethrowAsIggyException([this] { return ConnectionInfo::FromFfi(Handle()->get_connection_info()); });
 }
 
 void IggyBlockingClient::ResolveOperation(std::uint64_t operation_id, std::chrono::microseconds timeout) {
@@ -201,13 +331,15 @@ void IggyBlockingClient::Logout() {
 }
 
 UserInfoDetails IggyBlockingClient::GetUser(const Identifier &user) {
-    return RethrowAsIggyException([this, &user] { return UserInfoDetails::FromFfi(Handle()->get_user(user.ToFfi())); });
+    return RethrowAsIggyException([this, &user](ffi::ErrorInfo &error_info) {
+        return UserInfoDetails::FromFfi(Handle()->get_user(user.ToFfi(), error_info));
+    });
 }
 
 std::vector<UserInfo> IggyBlockingClient::GetUsers() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<UserInfo> users;
-        auto ffi_users = Handle()->get_users();
+        auto ffi_users = Handle()->get_users(error_info);
         users.reserve(ffi_users.size());
         for (auto &user : ffi_users) {
             users.push_back(UserInfo::FromFfi(std::move(user)));
@@ -223,9 +355,9 @@ UsersPage IggyBlockingClient::GetUsersPage(const NamedPageQuery &query) {
 }
 
 std::vector<PersonalAccessTokenInfo> IggyBlockingClient::GetPersonalAccessTokens() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<PersonalAccessTokenInfo> tokens;
-        auto ffi_tokens = Handle()->get_personal_access_tokens();
+        auto ffi_tokens = Handle()->get_personal_access_tokens(error_info);
         tokens.reserve(ffi_tokens.size());
         for (auto &token : ffi_tokens) {
             tokens.push_back(PersonalAccessTokenInfo::FromFfi(std::move(token)));
@@ -275,9 +407,9 @@ void IggyBlockingClient::UpdateUser(const Identifier &user, const UserUpdateOpti
 }
 
 std::string IggyBlockingClient::CreatePersonalAccessToken(std::string name, const Expiry &expiry) {
-    return RethrowAsIggyException([this, &name, &expiry] {
-        return std::string(
-            Handle()->create_personal_access_token(std::move(name), std::string(expiry.Kind()), expiry.Value()));
+    return RethrowAsIggyException([this, &name, &expiry](ffi::ErrorInfo &error_info) {
+        return std::string(Handle()->create_personal_access_token(std::move(name), std::string(expiry.Kind()),
+                                                                  expiry.Value(), error_info));
     });
 }
 
@@ -310,9 +442,9 @@ void IggyBlockingClient::UpdateStream(const Identifier &stream, const StreamUpda
 }
 
 std::vector<Stream> IggyBlockingClient::GetStreams() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<Stream> streams;
-        auto ffi_streams = Handle()->get_streams();
+        auto ffi_streams = Handle()->get_streams(error_info);
         streams.reserve(ffi_streams.size());
         for (auto &stream : ffi_streams) {
             streams.push_back(Stream::FromFfi(std::move(stream)));
@@ -327,9 +459,10 @@ StreamsPage IggyBlockingClient::GetStreamsPage(const NamedPageQuery &query) {
     });
 }
 
-StreamDetails IggyBlockingClient::GetStream(const Identifier &stream) {
-    return RethrowAsIggyException(
-        [this, &stream] { return StreamDetails::FromFfi(Handle()->get_stream(stream.ToFfi())); });
+std::optional<StreamDetails> IggyBlockingClient::GetStream(const Identifier &stream) {
+    return RethrowAsIggyException([this, &stream](ffi::ErrorInfo &error_info) {
+        return FoundOrNone(Handle()->get_stream(stream.ToFfi(), error_info), &StreamDetails::FromFfi);
+    });
 }
 
 void IggyBlockingClient::DeleteStream(const Identifier &stream) {
@@ -434,15 +567,19 @@ void IggyBlockingClient::UpdateTopic(const Identifier &stream,
         ffi_options.name      = options.Name().value_or("");
         ffi_options.reset     = ToFfiResetKeys(options.ResetKeys());
         ffi_options.raw_reset = ToFfiRawResetKeys(options.RawResetKeys());
+        if (auto value = options.GeoMode()) {
+            ffi_options.has_geo_mode = true;
+            ffi_options.geo_mode     = std::string(iggy::to_string(*value));
+        }
 
         Handle()->update_topic(stream.ToFfi(), topic.ToFfi(), std::move(ffi_options), error_info);
     });
 }
 
 std::vector<Topic> IggyBlockingClient::GetTopics(const Identifier &stream) {
-    return RethrowAsIggyException([this, &stream] {
+    return RethrowAsIggyException([this, &stream](ffi::ErrorInfo &error_info) {
         std::vector<Topic> topics;
-        auto ffi_topics = Handle()->get_topics(stream.ToFfi());
+        auto ffi_topics = Handle()->get_topics(stream.ToFfi(), error_info);
         topics.reserve(ffi_topics.size());
         for (auto &topic : ffi_topics) {
             topics.push_back(Topic::FromFfi(std::move(topic)));
@@ -457,9 +594,10 @@ TopicsPage IggyBlockingClient::GetTopicsPage(const Identifier &stream, const Nam
     });
 }
 
-TopicDetails IggyBlockingClient::GetTopic(const Identifier &stream, const Identifier &topic) {
-    return RethrowAsIggyException(
-        [this, &stream, &topic] { return TopicDetails::FromFfi(Handle()->get_topic(stream.ToFfi(), topic.ToFfi())); });
+std::optional<TopicDetails> IggyBlockingClient::GetTopic(const Identifier &stream, const Identifier &topic) {
+    return RethrowAsIggyException([this, &stream, &topic](ffi::ErrorInfo &error_info) {
+        return FoundOrNone(Handle()->get_topic(stream.ToFfi(), topic.ToFfi(), error_info), &TopicDetails::FromFfi);
+    });
 }
 
 void IggyBlockingClient::DeleteTopic(const Identifier &stream, const Identifier &topic) {
@@ -511,19 +649,19 @@ ConsumerGroupDetails IggyBlockingClient::CreateConsumerGroup(const Identifier &s
     });
 }
 
-ConsumerGroupDetails IggyBlockingClient::GetConsumerGroup(const Identifier &stream,
-                                                          const Identifier &topic,
-                                                          const Identifier &group) {
-    return RethrowAsIggyException([this, &stream, &topic, &group] {
-        return ConsumerGroupDetails::FromFfi(
-            Handle()->get_consumer_group(stream.ToFfi(), topic.ToFfi(), group.ToFfi()));
+std::optional<ConsumerGroupDetails> IggyBlockingClient::GetConsumerGroup(const Identifier &stream,
+                                                                         const Identifier &topic,
+                                                                         const Identifier &group) {
+    return RethrowAsIggyException([this, &stream, &topic, &group](ffi::ErrorInfo &error_info) {
+        return FoundOrNone(Handle()->get_consumer_group(stream.ToFfi(), topic.ToFfi(), group.ToFfi(), error_info),
+                           &ConsumerGroupDetails::FromFfi);
     });
 }
 
 std::vector<ConsumerGroup> IggyBlockingClient::GetConsumerGroups(const Identifier &stream, const Identifier &topic) {
-    return RethrowAsIggyException([this, &stream, &topic] {
+    return RethrowAsIggyException([this, &stream, &topic](ffi::ErrorInfo &error_info) {
         std::vector<ConsumerGroup> groups;
-        auto ffi_groups = Handle()->get_consumer_groups(stream.ToFfi(), topic.ToFfi());
+        auto ffi_groups = Handle()->get_consumer_groups(stream.ToFfi(), topic.ToFfi(), error_info);
         groups.reserve(ffi_groups.size());
         for (auto &group : ffi_groups) {
             groups.push_back(ConsumerGroup::FromFfi(std::move(group)));
@@ -603,14 +741,15 @@ ConsumerOffsetInfo IggyBlockingClient::GetConsumerOffset(const Consumer &consume
                                                          const Identifier &stream,
                                                          const Identifier &topic,
                                                          const std::optional<std::uint32_t> partition_id) {
-    return RethrowAsIggyException([this, &consumer, &stream, &topic, partition_id] {
+    return RethrowAsIggyException([this, &consumer, &stream, &topic, partition_id](ffi::ErrorInfo &error_info) {
         constexpr auto unspecified_partition_id = std::numeric_limits<std::uint32_t>::max();
         if (partition_id == unspecified_partition_id) {
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        return ConsumerOffsetInfo::FromFfi(Handle()->get_consumer_offset(
-            stream.ToFfi(), topic.ToFfi(), ffi_partition_id, std::string(consumer.KindName()), consumer.Id().ToFfi()));
+        return ConsumerOffsetInfo::FromFfi(
+            Handle()->get_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
+                                          std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info));
     });
 }
 
@@ -630,18 +769,20 @@ void IggyBlockingClient::DeleteConsumerOffset(const Consumer &consumer,
 }
 
 ClientInfoDetails IggyBlockingClient::GetMe() {
-    return RethrowAsIggyException([this] { return ClientInfoDetails::FromFfi(Handle()->get_me()); });
+    return RethrowAsIggyException(
+        [this](ffi::ErrorInfo &error_info) { return ClientInfoDetails::FromFfi(Handle()->get_me(error_info)); });
 }
 
 ClientInfoDetails IggyBlockingClient::GetClient(std::uint32_t client_id) {
-    return RethrowAsIggyException(
-        [this, client_id] { return ClientInfoDetails::FromFfi(Handle()->get_client(client_id)); });
+    return RethrowAsIggyException([this, client_id](ffi::ErrorInfo &error_info) {
+        return ClientInfoDetails::FromFfi(Handle()->get_client(client_id, error_info));
+    });
 }
 
 std::vector<ClientInfo> IggyBlockingClient::GetClients() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<ClientInfo> clients;
-        auto ffi_clients = Handle()->get_clients();
+        auto ffi_clients = Handle()->get_clients(error_info);
         clients.reserve(ffi_clients.size());
         for (auto &client : ffi_clients) {
             clients.push_back(ClientInfo::FromFfi(std::move(client)));
@@ -651,10 +792,10 @@ std::vector<ClientInfo> IggyBlockingClient::GetClients() {
 }
 
 std::vector<OptionSpec> IggyBlockingClient::DescribeOptions(OptionsScope scope) {
-    return RethrowAsIggyException([this, scope] {
+    return RethrowAsIggyException([this, scope](ffi::ErrorInfo &error_info) {
         const auto scope_name = to_string(scope);
         std::vector<OptionSpec> specs;
-        auto ffi_specs = Handle()->describe_options(rust::String(scope_name.data(), scope_name.size()));
+        auto ffi_specs = Handle()->describe_options(rust::String(scope_name.data(), scope_name.size()), error_info);
         specs.reserve(ffi_specs.size());
         for (auto &spec : ffi_specs) {
             specs.push_back(OptionSpec::FromFfi(std::move(spec)));
@@ -670,7 +811,8 @@ MetadataChanges IggyBlockingClient::GetMetadataChanges(const MetadataChangesQuer
 }
 
 Stats IggyBlockingClient::GetStats() {
-    return RethrowAsIggyException([this] { return Stats::FromFfi(Handle()->get_stats()); });
+    return RethrowAsIggyException(
+        [this](ffi::ErrorInfo &error_info) { return Stats::FromFfi(Handle()->get_stats(error_info)); });
 }
 
 void IggyBlockingClient::RetireGeoOrigin(const std::string &origin) {

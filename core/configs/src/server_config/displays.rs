@@ -19,9 +19,10 @@
 //!
 //! Sections drawn from [`crate::common`] pick up [`Display`] from
 //! [`crate::displays`]; this module only adds the top-level
-//! [`ServerConfig`] formatter and the [`MessageBusConfig`] section
-//! formatter.
+//! [`ServerConfig`] formatter, the [`MessageBusConfig`] section
+//! formatter, and the `Debug` impls that keep cluster secrets unprinted.
 
+use super::cluster::{ClusterAuthConfig, ClusterJoinConfig};
 use super::external_auth::ExternalAuthConfig;
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
@@ -29,7 +30,7 @@ use super::partition::PartitionConfig;
 use super::quic::{QuicCertificateConfig, QuicConfig};
 use super::server::ServerConfig;
 use super::tcp::{TcpConfig, TcpTlsConfig};
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 
 impl Display for ServerConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -40,7 +41,7 @@ impl Display for ServerConfig {
              encryption: {}, memory_pool: {:?}, sharding: {:?}, \
              quic: {}, tcp: {}, http: {}, telemetry: {}, \
              metadata: {}, message_bus: {}, partition: {}, external_auth: {}, \
-             tiered_storage: {}, geo: {} }}",
+             tiered_storage: {}, geo: {}, ipc: {} }}",
             self.consumer_group,
             self.data_maintenance,
             self.heartbeat,
@@ -60,6 +61,7 @@ impl Display for ServerConfig {
             self.external_auth,
             self.tiered_storage,
             self.geo,
+            self.ipc,
         )
     }
 }
@@ -68,7 +70,7 @@ impl Display for PartitionConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{{ wal_bytes_max: {}, wal_group_commit_delay_micros: {}, validate_checksum: {}, prepare_queue_depth: {}, dedup_clients_max: {}, consumer_offsets_max: {}, \
+            "{{ wal_bytes_max: {}, wal_group_commit_delay_micros: {}, disk_io: {}, validate_checksum: {}, prepare_queue_depth: {}, dedup_clients_max: {}, consumer_offsets_max: {}, \
              offset_reservation_lease: {}, \
              evicted_ring_capacity: {}, evicted_ring_bytes_max: {}, \
              journal_memory_node_bytes_max: {}, \
@@ -77,6 +79,7 @@ impl Display for PartitionConfig {
              transfer_served_cache_bytes_max: {}, transfer_artifact_bytes_max: {} }}",
             self.wal_bytes_max,
             self.wal_group_commit_delay_micros,
+            self.disk_io,
             self.validate_checksum,
             self.prepare_queue_depth,
             self.dedup_clients_max,
@@ -192,5 +195,30 @@ impl Display for ExternalAuthConfig {
             "{{ enabled: {}, url: [redacted], timeout: {}, max_concurrent_callouts: {} }}",
             self.enabled, self.timeout, self.max_concurrent_callouts,
         )
+    }
+}
+
+impl Debug for ClusterAuthConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterAuthConfig")
+            .field("enabled", &self.enabled)
+            .field("shared_secret_set", &!self.shared_secret.is_empty())
+            .field(
+                "previous_shared_secret_set",
+                &!self.previous_shared_secret.is_empty(),
+            )
+            .finish()
+    }
+}
+
+impl Debug for ClusterJoinConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterJoinConfig")
+            .field("enabled", &self.enabled)
+            .field("seeds", &self.seeds)
+            .field("operation_id", &self.operation_id)
+            .field("endpoint", &self.endpoint)
+            .field("secret_set", &!self.secret.is_empty())
+            .finish()
     }
 }

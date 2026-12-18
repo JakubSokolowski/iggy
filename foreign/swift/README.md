@@ -8,6 +8,10 @@
 
 # Swift SDK for Iggy
 
+[apache/iggy-swift-sdk](https://github.com/apache/iggy-swift-sdk) is a mirror of
+[apache/iggy/foreign/swift](https://github.com/apache/iggy/tree/master/foreign/swift).
+Open issues and pull requests in [apache/iggy](https://github.com/apache/iggy).
+
 Official Swift client SDK for [Apache Iggy](https://iggy.apache.org) message streaming.
 
 The client is a TCP connection with optional TLS that speaks the consensus protocol,
@@ -15,19 +19,22 @@ signs in, keeps the session alive with a heartbeat, reconnects, and follows the 
 leader. It manages streams, topics, partitions, segments, users, personal access tokens,
 and consumer groups, sends and polls messages, stores consumer offsets, produces with a
 batching producer, and consumes with a consumer that tracks and commits its position.
-A runnable producer and consumer live in [`examples/swift`](../../examples/swift), and the
-scenarios every SDK shares run against this one from [`bdd/swift`](../../bdd/swift).
+A runnable producer and consumer live in [`examples/swift`](https://github.com/apache/iggy/tree/master/examples/swift), and the
+conformance corpus that every SDK shares runs against this one through
+[`conformance/agents/swift`](https://github.com/apache/iggy/tree/master/conformance/agents/swift).
 
-Swift supports the consensus wire protocol and checks commitment proof during
-automatic retries. It does not yet expose retained-operation resolve/abandon APIs,
-mutation lanes, or pending-operation limits. Those recovery features in the Rust
-and other native SDKs are outside the current Swift implementation.
+The development branch supports the consensus wire protocol and checks commitment proof during
+automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
+outcome in its lane until the caller resolves or abandons it. The metadata writes share
+one lane, and the sends and offset writes of one partition share another. A lane takes
+one write at a time, and the next one waits. The pending writes have the limits of the
+Rust SDK. Unlike the Rust SDK, it keeps no offset store or delete with an unknown outcome.
 
 ## Requirements
 
 - Swift 6.0 or later (Swift 6 language mode, strict concurrency)
 - macOS 13, iOS 16, tvOS 16, watchOS 9, visionOS 1, or Linux with a Swift 6 toolchain
-- An Iggy server that speaks the consensus protocol (`iggy-server` from this repository)
+- An Iggy server that speaks the consensus protocol (`iggy-server` from `apache/iggy`)
 
 The SDK depends on [SwiftNIO](https://github.com/apple/swift-nio),
 [swift-nio-ssl](https://github.com/apple/swift-nio-ssl),
@@ -36,32 +43,37 @@ The SDK depends on [SwiftNIO](https://github.com/apple/swift-nio),
 
 ## Installation
 
-Swift Package Manager resolves a package from the root of a git repository, so the Iggy repository root carries a `Package.swift` that publishes this SDK. Depend on the Iggy repository itself.
-
-There is no stable Swift release yet. Until there is, pin a development snapshot exactly, replacing `0.1.10-edge.1` with the newest `vX.Y.Z-edge.N` tag:
+Add the SDK to your Swift package and the `Iggy` product to your target.
 
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/apache/iggy.git", exact: "0.1.10-edge.1")
+    .package(url: "https://github.com/apache/iggy-swift-sdk.git", exact: "0.2.0")
 ],
 targets: [
-    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy")])
+    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy-swift-sdk")])
 ]
 ```
 
-Stable Swift releases use `vX.Y.Z` tags after PMC approval. An `X.Y.Z-edge.N` tag is a development snapshot of unreleased changes, not an Apache release, and a version range never selects one. Once a stable release exists, depend on it with `.upToNextMinor(from: "X.Y.Z")`: while the SDK is 0.x, `from:` would also take the next minor release. A requirement must start at the first stable `v0.1.x` tag, because the repository's `0.0.4` to `0.0.52` tags predate the Swift SDK and have no root manifest.
+If you previously depended on `apache/iggy`, change the URL and the package identity
+from `iggy` to `iggy-swift-sdk`, then run `swift package resolve`. Keep `import Iggy`.
+SwiftPM versions are available only in the SDK mirror.
 
-The first resolve mirror-clones the whole Iggy repository, about 145 MiB with every pull request ref, and checks out its 67 MiB tree for a 0.8 MiB SDK. SwiftPM keeps the clone in its cache, so later resolves fetch only new commits.
+For SDK 0.2.0 and Iggy server 0.10.0, see the
+[Swift installation and usage guide](https://github.com/apache/iggy/blob/master/docs/sdk/swift/intro.mdx).
+The examples below follow the development branch.
 
-From a checkout of this repository, depend on its root by path. SwiftPM names a path dependency after its directory, so the package is `iggy` for a checkout in `../iggy`:
+For development, replace `exact: "0.2.0"` with `branch: "main"` or pin an
+[edge snapshot](https://github.com/apache/iggy-swift-sdk/tags) such as `exact: "0.2.1-edge.4"`.
+
+For local development in a checkout of `apache/iggy`, SwiftPM names a path dependency after its directory.
 
 ```swift
 dependencies: [
-    .package(path: "../iggy")
+    .package(path: "../iggy/foreign/swift")
 ],
 targets: [
-    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "iggy")])
+    .target(name: "MyApp", dependencies: [.product(name: "Iggy", package: "swift")])
 ]
 ```
 
@@ -80,11 +92,20 @@ let topic = try await client.createTopic(streamID: "orders", name: "created", op
 await client.shutdown()
 ```
 
-One client owns one connection and is safe to share between tasks: requests are
-serialized on the connection. A deferred poll or fetch is the
-exception. The server can hold it for its whole wait, so it goes over a connection of its
-own, bound to the same session. `disconnect()` closes the connection until the next `connect()`,
-`shutdown()` is final.
+One client owns one connection and is safe to share between tasks. The connection carries
+many requests at once. The server holds a deferred poll or fetch until messages arrive or its
+wait ends. Meanwhile, the other requests of the client go on, one after another. In a cluster,
+the client opens one more connection to each primary that it polls or stores offsets on, bound
+to the same session. Without automatic reconnection, it does not dial such a connection again
+after it closed, until the next `connect()`. `disconnect()` cancels the polls and fetches that
+the server holds and closes the connections until the next `connect()`, `shutdown()` is final.
+
+A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
+A logout is the exception. The server can end the session before it answers. So the client
+closes the connection, and the next request binds the session again or signs in. If the server
+goes silent, the client closes the connection, and the next request dials again. A deferred poll
+or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
+One that reads from `.next` and every request with `.onRead` fail instead.
 
 ### Configuration
 
@@ -104,7 +125,7 @@ set, and against the host of the address unless `TLSOptions.domain` names anothe
 
 ### Connection strings
 
-A client can also take the connection string every Iggy SDK reads. The credentials
+A client can also take a TCP connection string. The credentials
 become the auto-login, either `username:password` or a personal access token alone:
 
 ```swift
@@ -117,24 +138,29 @@ The options are `tls`, `tls_domain`, `tls_ca_file`, `reconnection_retries` (a co
 `max_pending_operations`, and `max_pending_operation_bytes`. Durations take the spellings
 of the Rust SDK, such as `500ms`, `5s`, or `1h 30m`. An unknown option or a malformed
 value fails with `invalidConnectionString`, and a bad retry count with
-`invalidNumberValue`, so a string is valid in every SDK or in none. Only the `iggy://`
-and `iggy+tcp://` schemes are accepted.
+`invalidNumberValue`. Only the `iggy://` and `iggy+tcp://` schemes are accepted.
+
+Swift does not yet accept the Rust TCP options `reconnection_max_retries` and
+`tls_validate_certificate`. Rust reports an invalid retry count as
+`InvalidConnectionString`. Cross-SDK connection-string compatibility is tracked
+in [#4883](https://github.com/apache/iggy/issues/4883).
+
+Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
 
 Some options read differently than in Rust:
 
-- `tls` and `nodelay` take `true` or `false`, and any other value fails, where Rust
-  reads it as false.
 - Without `nodelay` the client keeps Nagle off, its own default.
 - `reconnection_interval` is the full pause between rounds over the endpoints. Rust
   takes it as the base of a jittered backoff capped at 10 seconds.
 - `reestablish_after` is how long after the last successful connection the client
   waits before redialing that endpoint. Rust takes it as the uptime that resets the
-  backoff.
+  backoff. A client of a single node dials only the address it was given, because the
+  node can advertise one that does not reach it.
 - A request that needs the connection waits for the redial, up to the request timeout
   (30 seconds by default), and fails when the wait, or the `reconnection_interval`
   pause, outlasts it. An explicit `connect()` waits it out.
-- The pending operation limits are checked and then ignored, since this client keeps
-  no operations to replay.
+- `max_pending_operations` and `max_pending_operation_bytes` set `pendingOperations`,
+  as in Rust. A limit above `Int.max` counts as `Int.max`.
 
 ### Resource options
 
@@ -174,6 +200,8 @@ try await client.updateTopic(streamID: "payments-v2", topicID: "orders", options
 The server stores it wrapped and never returns it: reads report `encryptionKeySource`, `encryptionKeyFingerprint`, and `encryptionKekFingerprints`, and `EncryptionKey.fingerprint(_:)` computes the fingerprint of a key to compare. Without a key, a server with encryption enabled generates one for the stream.
 
 ### List pages
+
+The paginated API requires a development build. With SDK 0.2.0, use `getStreams()` to read all streams.
 
 `getStreams()`, `getTopics(streamID:)`, `getConsumerGroups(streamID:topicID:)` and `getUsers()` return a whole list. Each of them reads the list in pages of at most 1,000 items, so the result is not one consistent read. An entity that someone creates or deletes during the read can appear or not appear. The read keeps the sign-in it started with, and one request timeout covers every page. If the server answers with the cursor it was sent, the read fails with `invalidCommand`.
 
@@ -268,11 +296,28 @@ goes again: a read, a ping, or a request that the server never admitted. If the 
 refuses a request as a stale client, the request fails with `staleClient` (30). The
 next call binds the same session again, and signs in only if the server no longer holds it.
 
-If the connection of a sent replicated write drops, or an eviction ends its session, the
+In SDK 0.2.0, a replicated write with an unknown outcome fails with `transientNotCommitted`.
+Check the server state before retrying. This version does not retain the write for replay.
+
+On the development branch, if the connection of a sent replicated write drops, or an eviction ends its session, the
 outcome of the write is unknown. Only a reconnect that binds the same session sends the
-write again. Otherwise the write fails with `transientNotCommitted`, so that it is never
-applied twice. If a request that was never sent still waits for the reconnect at its
-deadline, it fails with `transientNotAccepted`.
+write again. If the outcome is still unknown at the deadline, the write fails with
+`operationUncertain` (14006), whose `operationID` is the request number of its frame. The
+client keeps the write, and every later write of its lane fails with `laneBlocked`
+(14007) until `resolveOperation(_:timeout:)` replays the write under the same request
+number, or `abandonOperation(_:)` gives it up. The server answers the replay from its
+reply cache if the write committed, so the write is never applied twice. A write of a
+session that ended fails with `transientNotCommitted` (57), as no replay can reach it. If
+a request that was never sent still waits for the reconnect at its deadline, it fails with
+`transientNotAccepted`. A caller cancelled after its write went out gets
+`CancellationError`, and the client keeps the write as one with an unknown outcome.
+
+The writes in flight and the writes that the client keeps share the limits of
+`ClientConfiguration.pendingOperations`, as in the Rust SDK: 256 writes and 64 MiB of
+frames by default. A write takes its place before it takes a request number. It waits
+for room until its deadline, and then fails with `transientNotAccepted`. A frame larger
+than the byte limit fails at once with `invalidSizeBytes` (80). A kept write holds its
+place until a resolution, an abandon, or a new session takes it.
 
 If a timeout or an outage leaves the client disconnected, the next call or heartbeat
 reconnects it. The reconnect needs credentials to sign in with. It signs in as the caller
@@ -286,8 +331,9 @@ A call made before a `login`, `logout`, or `disconnect` never runs under a sessi
 opened after it. This holds for every request of the call. A send with balanced or key
 partitioning reads the topic first, and a consumer group poll syncs its assignment first.
 If the caller signs in or out between two requests of a call, the next request is not
-sent. If the outcome of the call is unknown, it fails with `transientNotCommitted`.
-Otherwise it fails with `unauthenticated`.
+sent. If the outcome of the call is unknown, it fails with `operationUncertain` while the
+session that sent it is still bound, and with `transientNotCommitted` once that session
+ended. Otherwise it fails with `unauthenticated`.
 
 If the server refuses the credentials of the automatic sign-in, a call that waits for it
 fails with `unauthenticated`. The error has the refusal as its context. For example, the
@@ -304,7 +350,7 @@ session. Best-effort roster discovery does not turn a successful sign-in into a 
 
 ### Messages
 
-`sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after `transientNotCommitted` carries the same ids.
+`sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after an unknown outcome carries the same ids.
 
 `pollMessages` reads one partition with one request, starting where the strategy says, within the limits of `PollOptions`:
 
@@ -423,7 +469,7 @@ A later caller of `close()` waits for the same close and gets its result. A canc
 ### Consumer groups
 
 `joinConsumerGroup`, `leaveConsumerGroup`, `createConsumerGroup` and `getConsumerGroup` manage groups directly, but reading a group goes through a `PartitionReader` or an `IggyConsumer` that names `.group(id)`, which joins on its own. Membership belongs to the session. A reconnect resumes the session and keeps it.
-If the outcome of the join of a new reader, or of the group create before it, is unknown, building the reader fails with `transientNotCommitted`. The client keeps nothing of that request, so the next build starts over. A join that landed keeps the member in the group until the session ends.
+If the outcome of the join of a new reader, or of the group create before it, is unknown, building the reader fails with `operationUncertain`. As in the Rust SDK, the reader abandons that request at once, so the next build starts over. A join that landed keeps the member in the group until the session ends. The close abandons a leave with an unknown outcome in the same way, so it blocks no later metadata write of the client.
 
 When the server no longer holds the session, the client signs in under a new one and the reader joins again. In a cluster, reads and offset writes go to the partition's primary over a second connection bound to the same session, and the heartbeat syncs every joined group.
 
@@ -456,11 +502,12 @@ by then, so a resend from `errorHandler` during that final flush fails with
 
 The producer retries only a request the server refused to admit or that found no
 connection, since a retry is a new request: anything that may have committed, such as
-`transientNotCommitted` or `disconnected`, is left to the caller, and the server does
+`operationUncertain`, `transientNotCommitted` or `disconnected`, is left to the caller, and the server does
 not deduplicate a resend. Resend a failed tail only when its `cause` proves the first
 request never committed; `ProducerSendError` lists those causes. The Rust producer has
-since handed these retries to its client's operation lanes, which the Swift client does
-not have yet.
+since handed these retries to its client's operation lanes. The Swift client keeps a send
+with an unknown outcome in its lane, but the producer does not resolve it by itself:
+`resolveOperation(_:timeout:)` of the client does.
 
 A send belongs to the session it started in. Once the caller signs in or out, what it
 has not written yet, a background batch still queued, or a retry still waiting, fails
@@ -499,7 +546,7 @@ It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read
 `shutdown()` counts the last message under `.processing` and closes the reader. The close stores the counted positions under `.auto`. Under `.onRead`, it moves the offset of each partition back to the last message handed over. Then it leaves the group. At `offsetDrainTimeout`, `shutdown()` cancels the close and waits for its end, as described for `PartitionReader`.
 After that, `shutdown()` can wait up to 30 seconds for each offset write and lookup in flight or not sent yet. It can also wait up to the request timeout of `pollOptions` for each read in flight. The leave first waits for a join in flight, which sends up to three requests. So the leave can take up to four times the client `requestTimeout`.
 
-Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create or join whose reply was lost, since the Swift client has no operation lanes. For the same reason a store of a partition waits for a read in flight that reads or moves the stored offset of that partition, and no such read starts while the store waits.
+Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create, join or leave whose reply was lost: it abandons that write, and the next build joins again. A store of a partition waits for a read in flight that reads or moves the stored offset of that partition. No such read starts while the store waits. Then the store waits for the send of the partition in flight. While the client keeps a send of the partition with an unknown outcome, the store fails with `laneBlocked`.
 
 ### Raw requests
 
@@ -534,29 +581,33 @@ Three codes tell what happened to a request that did not complete:
 
 - `transientNotAccepted` (58): the server did not admit the request, so a retry is
   safe.
-- `transientNotCommitted` (57): the outcome is unknown, and the server possibly applied
-  the write. Read the state before you write it again.
+- `operationUncertain` (14006): the outcome of a write is unknown, and the client keeps
+  the write. Its lane refuses later writes with `laneBlocked` (14007) until
+  `resolveOperation(_:timeout:)` or `abandonOperation(_:)` takes the operation.
+- `transientNotCommitted` (57): the outcome is unknown, the server possibly applied the
+  write, and the client keeps nothing of it, as for a write of a session that ended or an
+  offset store. Read the state before you write it again. An offset store or delete waits
+  for the sends of its partition, and fails with `laneBlocked` while the client keeps one.
 - `fetchProgressUncertain` (14010): a poll or fetch with `.onRead` lost its reply, so the
   server may have stored its offset. Its partition is blocked with
   `partitionLaneBlocked` (14009) until `abandonOperation(_:)` takes the operation.
 - `unauthenticated` (40): the request needs a session. Sign in, then retry.
 
-The Rust SDK and the other native SDKs keep a write with an unknown outcome in a
-retained-operation registry and fail it with `operationUncertain` (14006). Swift has no
-such registry, so it reports the same case as `transientNotCommitted` (57).
-
 A lost reply followed by session end remains uncertain, including after account
-reactivation or a new login. Swift has no resolver for that receipt; a fresh send
-can duplicate the earlier write. See the server's
-[session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).
+reactivation or a new login. No resolution reaches a write of a session that ended, so
+a fresh send can duplicate the earlier write. See the server's
+[session and revocation policy](https://github.com/apache/iggy/blob/master/core/server/README.md#sessions-and-retry-receipts).
 
 Each node counts the messages in its stream, topic and system stats. After a
 successful send, a node that is not the partition primary shows the new count
 only after the next prepare or commit broadcast. When no other write follows,
 this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
-See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+See [metadata freshness and counters](https://github.com/apache/iggy/blob/master/core/server/README.md#metadata-freshness-and-counters).
 
 ## Testing
+
+Run the development commands below in `apache/iggy`. The server, Rust fixture generator
+dependencies and conformance tests live there. The mirror can run `swift test` from its root.
 
 ```bash
 cd foreign/swift
@@ -599,11 +650,17 @@ The resource options tests compare against `Tests/IggyTests/Fixtures/resource_op
 
 The metadata changes scenario that churns the change log past its capacity runs only when `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY` is set for both the server and the test run, for example to 64.
 
-The shared scenarios in `bdd/scenarios` run through `bdd/swift/tests`, a package with a
-small Gherkin runner. CI runs it in Docker with `scripts/run-bdd-tests.sh swift`. Against a
-local server started as above with `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY=64`, run one
-feature with `IGGY_TCP_ADDRESS=127.0.0.1:8090 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy
-BDD_FEATURE=stream_options swift run iggy-bdd` from `bdd/swift/tests`. The examples run with
+The shared corpus in `conformance/tests` runs through the agent in
+`conformance/agents/swift`. The run script starts binaries that it does not build, so build them
+first from the repository root:
+
+```bash
+cargo build --bin iggy-server --bin iggy --bin iggy-conformance
+scripts/run-conformance-tests.sh swift
+```
+
+On macOS, the cluster tests also need a loopback alias for the proxy host. See
+[Run the suite](https://github.com/apache/iggy/blob/master/conformance/README.md#run-the-suite) for both steps. The examples run with
 `scripts/run-examples-from-readme.sh --language swift`.
 
 ## Contributing
@@ -617,23 +674,30 @@ swift format lint --strict --recursive Sources Tests Package.swift
 swift build -Xswiftc -warnings-as-errors
 ```
 
-The same configuration covers the examples, the BDD runner and the root manifest, from the repository root:
+To check the examples, run this command from the root of `apache/iggy`.
 
 ```bash
-for package in examples/swift/getting-started bdd/swift/tests; do
-  swift format lint --strict --recursive --configuration foreign/swift/.swift-format "$package/Sources" "$package/Package.swift"
-done
-swift format lint --strict --configuration foreign/swift/.swift-format Package.swift
+swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
+  examples/swift/getting-started/Sources examples/swift/getting-started/Package.swift
 ```
 
 ### Releasing
 
-`IggyVersion.sdkVersion` in `Sources/Iggy/Iggy.swift` is the SDK version. Change it only with `scripts/bump-version.sh sdk-swift` from the repository root, which also regenerates the golden vectors that embed it: `--edge` for the next development snapshot, `--patch --edge` for the first snapshot after a stable release, `--strip-edge` for the version that goes to a release vote.
+Run `scripts/bump-version.sh sdk-swift` in `apache/iggy` to update `IggyVersion.sdkVersion`
+and regenerate its golden vectors. Use `--edge` for the next snapshot, `--patch --edge`
+for the first snapshot after a stable release, or `--strip-edge` to prepare a vote.
 
-After a merge to master, CI tags an untagged `X.Y.Z-edge.N` version as `vX.Y.Z-edge.N`.
+The [mirror](https://github.com/apache/iggy-swift-sdk/actions/workflows/mirror.yml)
+checks `master` every 15 minutes. It tags the first SDK snapshot for each new
+`X.Y.Z-edge.N` version as `vX.Y.Z-edge.N`. Later commits with the same version
+advance `main` without moving the tag.
 
-For a stable release, the PMC vote must cover the Swift version and source archive, including the root manifest. The release manager verifies the vote result and publishes the signed source release through Apache's release process. The workflow does not verify the vote automatically. Merging a plain `X.Y.Z` version to master does not publish a stable Swift tag.
+Stable releases require PMC approval of the source archive, including `foreign/swift/Package.swift`.
+The release manager verifies the vote and publishes the signed source release.
+The workflow checks the source and version but cannot verify the vote.
 
-After that, run the Publish workflow on the voted commit with `publish_other=swift` and `create_edge_docker_tag=false`. Run with `dry_run=true` first, then `dry_run=false` and `skip_tag_creation=false` to publish the tag.
-
-The root `Package.swift` declares only the library. Its tools version, platforms, dependencies and `Iggy` target must match this package's manifest, and CI fails when they differ.
+1. Open [Publish](https://github.com/apache/iggy-swift-sdk/actions/workflows/publish.yml)
+   in `apache/iggy-swift-sdk` and select `main`.
+2. Enter the full approved `apache/iggy` commit SHA and version `X.Y.Z` without a `v` prefix.
+3. Run with `dry_run=true` to validate the commit and build the package.
+4. Repeat with the same inputs and `dry_run=false` to create `vX.Y.Z` in the mirror.

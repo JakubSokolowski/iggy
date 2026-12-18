@@ -33,20 +33,18 @@
 use std::cell::{Cell, RefCell};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Either, LocalBoxFuture, Shared};
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use iggy_object_store::{
     ErrorClass, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
     ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass, TierJobRequest,
     TierScope,
 };
-use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
@@ -54,15 +52,20 @@ use tracing::{error, warn};
 
 use crate::PartitionLeft;
 use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::index_files::{DiskIndexFiles, IndexFiles};
 use crate::io::PartitionIoQuiescence;
 use crate::poll_plan::DiskFault;
+use crate::read_runtime::{CompioRuntime, ReadRuntime};
+#[cfg(any(test, feature = "simulator"))]
+use crate::remote_blocks::RemoteReadMetrics;
 use crate::remote_blocks::{
-    PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, RemoteReadMetrics, StoreSlot,
+    NextSegment, OwnStoreGate, PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks,
+    StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
 use crate::segment_upload::{is_recorded_log, is_whole_index};
-use crate::state_transfer::{STAGING_SUFFIX, fsync_dir};
+use crate::state_transfer::STAGING_SUFFIX;
 
 /// Bytes of an index object that one GET asks for: a whole number of entries,
 /// so every response can be checked on its own.
@@ -82,6 +85,8 @@ const STORED_SEGMENT_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many segments one check of a stored front asks the store about at a
 /// time.
 const STORED_SEGMENT_CHECKS: usize = 4;
+
+type SegmentRead = Result<Frozen<4096>, DiskFault>;
 
 /// The reads of an [`ObjectStore`], behind a pointer, so a partition does not
 /// carry the provider's type.
@@ -238,12 +243,12 @@ impl<E> ExecutorObjects<E> {
 /// through the same plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRange {
-    pub key: SegmentKey,
+    pub(crate) key: SegmentKey,
     /// The segment's last offset when the keys of its objects name it after
     /// the first one, as the manifest of the cluster that stored them says.
     /// `None` for objects keyed by the first offset alone.
     pub keyed_end_offset: Option<u64>,
-    pub range: Range<u64>,
+    pub(crate) range: Range<u64>,
 }
 
 impl RemoteRange {
@@ -264,6 +269,7 @@ impl RemoteRange {
         self.range.end - self.range.start
     }
 
+    /// Whether the range holds no segment data.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.range.end == self.range.start
@@ -338,7 +344,8 @@ impl FreshReads {
 }
 
 /// The read settings of one incarnation of a partition, which every poll
-/// plan of it shares and reads at each read of the store.
+/// plan of it shares and reads at each read of the store, and what its reads
+/// learned of its batches.
 ///
 /// A plan runs off the pump, after plans built later may have run. Reading
 /// the shared value keeps an older plan from putting back a limit that the
@@ -347,15 +354,23 @@ impl FreshReads {
 /// that is gone.
 #[derive(Debug, Clone, Default)]
 pub struct ReadPolicy {
-    topic: Rc<Cell<(Option<usize>, Option<u64>)>>,
+    shared: Rc<SharedPolicy>,
     left: PartitionLeft,
+}
+
+#[derive(Debug, Default)]
+struct SharedPolicy {
+    /// The limit and readahead of the partition's topic.
+    topic: Cell<(Option<usize>, Option<u64>)>,
+    /// See [`ReadPolicy::widest_batch`].
+    widest_batch: Cell<u64>,
 }
 
 impl ReadPolicy {
     /// The incarnation reads with the limit and readahead of `settings`
     /// from now on.
     pub(crate) fn set(&self, settings: &PartitionReadSettings) {
-        self.topic.set((settings.limit, settings.read_ahead));
+        self.shared.topic.set((settings.limit, settings.read_ahead));
     }
 
     /// The incarnation left the shard, so its reads start no GET and keep
@@ -364,14 +379,28 @@ impl ReadPolicy {
         self.left.set();
     }
 
-    /// What a read reads with now.
-    pub(crate) fn current(&self) -> PartitionReadSettings {
-        let (limit, read_ahead) = self.topic.get();
+    /// What a read reads with now, for a reader that waits until `deadline`.
+    pub(crate) fn current(&self, deadline: Option<Instant>) -> PartitionReadSettings {
+        let (limit, read_ahead) = self.shared.topic.get();
         PartitionReadSettings {
             limit,
             read_ahead,
             left: Some(self.left.clone()),
+            deadline,
         }
+    }
+
+    /// The bytes of the widest batch that the partition committed or that a
+    /// read of it met, so a read tells the next ones what it found.
+    ///
+    /// A high-water, never lowered, and 0 after a restart until a commit or a
+    /// read raises it, so a batch can still be wider.
+    pub(crate) fn widest_batch(&self) -> u64 {
+        self.shared.widest_batch.get()
+    }
+
+    pub(crate) fn note_batch(&self, bytes: u64) {
+        self.shared.widest_batch.set(self.widest_batch().max(bytes));
     }
 }
 
@@ -379,6 +408,8 @@ impl ReadPolicy {
 pub struct RemoteSegments {
     objects: Rc<dyn RemoteObjects>,
     layout: KeyLayout,
+    runtime: Rc<dyn ReadRuntime>,
+    index_files: Rc<dyn IndexFiles>,
     /// See [`INDEX_GET_TIMEOUT`].
     pub(crate) index_get_timeout: Duration,
     /// The reads through the shard's cache, `None` for reads that go to the
@@ -387,14 +418,49 @@ pub struct RemoteSegments {
 }
 
 impl RemoteSegments {
+    /// Reads of `objects` that run on the compio runtime and the system
+    /// clock, until [`Self::with_runtime`] gives them another, and keep the
+    /// fetched indexes on the local disk, until [`Self::with_index_files`]
+    /// gives them another place.
     #[must_use]
     pub fn new(objects: Rc<dyn RemoteObjects>, layout: KeyLayout) -> Self {
         Self {
             objects,
             layout,
+            runtime: Rc::new(CompioRuntime),
+            index_files: Rc::new(DiskIndexFiles),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }
+    }
+
+    /// Run the reads on `runtime`. The polls that read through these segments
+    /// must take their deadlines from its clock.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Rc<dyn ReadRuntime>) -> Self {
+        self.blocks = self
+            .blocks
+            .map(|blocks| blocks.with_runtime(Rc::clone(&runtime)));
+        self.runtime = runtime;
+        self
+    }
+
+    /// The clock, the timer and the task spawner of the reads.
+    pub(crate) fn runtime(&self) -> &dyn ReadRuntime {
+        &*self.runtime
+    }
+
+    /// Keep the fetched indexes in `index_files`.
+    #[must_use]
+    pub fn with_index_files(mut self, index_files: Rc<dyn IndexFiles>) -> Self {
+        self.index_files = index_files;
+        self
+    }
+
+    /// Where the fetched indexes are.
+    #[must_use]
+    pub fn index_files(&self) -> &dyn IndexFiles {
+        &*self.index_files
     }
 
     /// Reads of the node's own store through the tier service `executor`,
@@ -432,7 +498,38 @@ impl RemoteSegments {
             gate,
             demand,
             ahead,
+            Rc::clone(&remote.runtime),
         ));
+        remote
+    }
+
+    /// Reads of the copy that the node keeps of a geo peer's segments in its
+    /// own store, under `layout`, the root of the copy, through the tier
+    /// service `executor` of that store. They go through `cache` as the store
+    /// in `slot` when the cache keeps what reads fetch, and share the bound on
+    /// readahead with the reads of the own store. The node's own store is
+    /// always open, whatever the peer's state.
+    #[must_use]
+    pub fn peer_copy<E>(
+        executor: E,
+        layout: KeyLayout,
+        cache: Option<&Rc<ReadCache>>,
+        slot: StoreSlot,
+    ) -> Self
+    where
+        E: TierExecutor + Clone + 'static,
+    {
+        let demand: Rc<dyn RemoteObjects> = Rc::new(ExecutorObjects::new(executor.clone()));
+        let Some(cache) = cache.filter(|cache| cache.keeps_fetched()) else {
+            return Self::new(demand, layout);
+        };
+        let ahead = Rc::new(ExecutorObjects::with_class(
+            executor,
+            TierJobClass::SpeculativeFetch,
+        ));
+        let gate = Rc::new(OwnStoreGate);
+        let mut remote = Self::through_cache(demand, ahead, layout, cache, slot, gate);
+        remote.blocks = remote.blocks.map(RemoteBlocks::on_own_service);
         remote
     }
 
@@ -444,35 +541,16 @@ impl RemoteSegments {
             Rc::clone(cache),
             Rc::clone(&self.objects),
             ahead,
+            Rc::clone(&self.runtime),
         ));
         self
     }
 
     /// The reads through the shard's cache when it keeps what they fetch.
-    fn fetched_into_cache(&self) -> Option<&RemoteBlocks> {
+    pub(crate) fn fetched_into_cache(&self) -> Option<&RemoteBlocks> {
         self.blocks
             .as_ref()
             .filter(|blocks| blocks.cache().keeps_fetched())
-    }
-
-    /// Whether the cache holds all `len` bytes of the segment in `source`
-    /// from byte `position`, for the partition that reads them with
-    /// `settings`, so that a read of them asks the store nothing.
-    pub(crate) fn holds(
-        &self,
-        source: &RemoteRange,
-        position: u64,
-        len: usize,
-        settings: &PartitionReadSettings,
-    ) -> bool {
-        let start = source.range.start + position;
-        let end = start + len as u64;
-        end <= source.range.end
-            && self
-                .reading(source.key.prefix, settings)
-                .ok()
-                .flatten()
-                .is_some_and(|(blocks, _)| blocks.holds_segment(source, &(start..end)))
     }
 
     /// Drop what the cache holds of the `len` bytes of the segment in
@@ -487,6 +565,7 @@ impl RemoteSegments {
 
     /// What the cache that these reads go through did since the last take,
     /// `None` without one.
+    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn take_read_metrics(&self) -> Option<RemoteReadMetrics> {
         self.blocks
@@ -762,7 +841,7 @@ impl RemoteSegments {
 
     /// The key of the `object` of the segment that `source` names, in the
     /// scheme its objects are keyed by.
-    fn object_key(&self, source: &RemoteRange, object: SegmentObject) -> String {
+    pub(crate) fn object_key(&self, source: &RemoteRange, object: SegmentObject) -> String {
         let SegmentKey {
             prefix,
             start_offset,
@@ -787,53 +866,69 @@ impl RemoteSegments {
         )
     }
 
-    /// Exactly `len` bytes of the segment in `source`, from byte `position`
-    /// of the segment, for the partition that reads it with `settings` and a
+    /// Exactly `len` bytes of `segment`, from byte `position` of the
+    /// segment, for the partition that reads it with `settings` and a
     /// poll that reads `poll_offset` next when it knows that offset. `next`
-    /// is the segment the reader goes on to, if it is in the same store,
-    /// which readahead may run on into.
+    /// is the segment that readahead may continue into, including a local
+    /// segment after the last remote object.
     ///
     /// An error the store may not repeat is retryable. Anything else is not:
     /// a missing object, a refusal, or fewer bytes than the segment holds.
-    pub(crate) async fn read(
+    ///
+    /// Only a complete cache hit returns a ready reply on the left. The
+    /// right side starts no fetch until the poll admits a store wait.
+    pub(crate) fn read(
         &self,
-        source: &RemoteRange,
+        segment: &RemoteRange,
         position: u64,
         len: usize,
-        next: Option<&RemoteRange>,
+        next: Option<NextSegment<'_>>,
         poll_offset: Option<u64>,
         settings: &PartitionReadSettings,
-    ) -> Result<Frozen<4096>, DiskFault> {
-        let start = source.range.start + position;
+    ) -> Either<future::Ready<SegmentRead>, impl Future<Output = SegmentRead>> {
+        let start = segment.range.start + position;
         let end = start + len as u64;
-        if end > source.range.end {
-            return Err(DiskFault::Tiered);
+        let cached = self.reading(segment.key.prefix, settings);
+        let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
+        if end <= segment.range.end
+            && let Ok(Some((blocks, reading))) = &cached
+            && let Some(bytes) =
+                blocks.cached_segment(reading, segment, &key_of, &(start..end), next, poll_offset)
+        {
+            return Either::Left(future::ready(Ok(bytes)));
         }
-        if let Some((blocks, reading)) = self.reading(source.key.prefix, settings)? {
-            let key_of = |source: &RemoteRange| self.object_key(source, source.key.object);
-            return blocks
-                .read_segment(reading, source, &key_of, start..end, next, poll_offset)
-                .await;
-        }
-        let key = self.object_key(source, source.key.object);
-        let object = self
-            .objects
-            .get_range(&key, start..end)
-            .await
-            .map_err(|error| fault(&key, &error))?;
-        if object.bytes.len() != len {
-            error!(
-                target: "iggy.partitions.diag",
-                plane = "partitions",
-                key,
-                start,
-                asked = len,
-                returned = object.bytes.len(),
-                "remote poll: the object is shorter than its segment"
-            );
-            return Err(DiskFault::Tiered);
-        }
-        Ok(Frozen::from(Owned::<4096>::copy_from_slice(&object.bytes)))
+        Either::Right(async move {
+            if end > segment.range.end {
+                return Err(DiskFault::Tiered);
+            }
+            if let Some((blocks, reading)) = cached? {
+                return blocks
+                    .read_segment(reading, segment, &key_of, start..end, next, poll_offset)
+                    .await;
+            }
+            if settings.left_shard() {
+                return Err(DiskFault::Retryable);
+            }
+            let key = key_of(segment);
+            let object = self
+                .objects
+                .get_range(&key, start..end)
+                .await
+                .map_err(|error| fault(&key, &error))?;
+            if object.bytes.len() != len {
+                error!(
+                    target: "iggy.partitions.diag",
+                    plane = "partitions",
+                    key,
+                    start,
+                    asked = len,
+                    returned = object.bytes.len(),
+                    "remote poll: the object is shorter than its segment"
+                );
+                return Err(DiskFault::Tiered);
+            }
+            Ok(Frozen::from(Owned::<4096>::copy_from_slice(&object.bytes)))
+        })
     }
 
     /// The leading run of `segments` whose `.log` and `.index` the store holds
@@ -845,15 +940,35 @@ impl RemoteSegments {
         prefix: ObjectPrefix,
         segments: Vec<SegmentRecord>,
     ) -> Vec<SegmentRecord> {
-        stream::iter(segments)
-            .map(
-                |record| async move { self.holds_segment(prefix, &record).await.then_some(record) },
-            )
-            .buffered(STORED_SEGMENT_CHECKS)
-            .take_while(|held| future::ready(held.is_some()))
-            .filter_map(future::ready)
+        self.check_segments(prefix, segments)
+            .take_while(|(_, held)| future::ready(*held))
+            .map(|(record, _)| record)
             .collect()
             .await
+    }
+
+    pub(crate) async fn unreadable_segment(
+        &self,
+        prefix: ObjectPrefix,
+        segments: Vec<SegmentRecord>,
+    ) -> Option<u64> {
+        self.check_segments(prefix, segments)
+            .filter_map(|(record, held)| future::ready((!held).then_some(record.start_offset)))
+            .next()
+            .await
+    }
+
+    fn check_segments(
+        &self,
+        prefix: ObjectPrefix,
+        segments: Vec<SegmentRecord>,
+    ) -> impl Stream<Item = (SegmentRecord, bool)> {
+        stream::iter(segments)
+            .map(move |record| async move {
+                let held = self.holds_segment(prefix, &record).await;
+                (record, held)
+            })
+            .buffered(STORED_SEGMENT_CHECKS)
     }
 
     async fn holds_segment(&self, prefix: ObjectPrefix, record: &SegmentRecord) -> bool {
@@ -866,15 +981,19 @@ impl RemoteSegments {
         };
         let (log_key, index_key) = (key(SegmentObject::Log), key(SegmentObject::Index));
         let heads = future::join(self.objects.head(&log_key), self.objects.head(&index_key));
-        let reason = match compio::time::timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads).await {
-            Ok((Ok(log), Ok(index))) => {
+        let reason = match self
+            .runtime()
+            .timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads)
+            .await
+        {
+            Some((Ok(log), Ok(index))) => {
                 if is_recorded_log(&log, record) && is_whole_index(&index) {
                     return true;
                 }
                 "the store holds other objects than the record describes".to_owned()
             }
-            Ok((Err(error), _) | (_, Err(error))) => error.to_string(),
-            Err(_) => "the store did not answer in time".to_owned(),
+            Some((Err(error), _) | (_, Err(error))) => error.to_string(),
+            None => "the store did not answer in time".to_owned(),
         };
         warn!(
             target: "iggy.partitions.diag",
@@ -909,24 +1028,27 @@ impl RemoteSegments {
         let written = self
             .stage_index(&key, log.len(), start_offset, &staging)
             .await;
+        let files = self.index_files();
         if written.is_err() {
             // Best effort: the staging sweeps remove what this leaves behind.
-            let _ = compio::fs::remove_file(&staging).await;
+            let _: Option<()> = files.remove(&staging).await.ok();
             return written;
         }
         if !fetch.may_publish() {
-            let _ = compio::fs::remove_file(&staging).await;
+            // As above, the staging sweeps remove what this leaves behind.
+            let _: Option<()> = files.remove(&staging).await.ok();
             return Err(DiskFault::Retryable);
         }
-        let renamed = compio::fs::rename(&staging, index_path).await;
+        let renamed = files.rename(&staging, index_path).await;
         if renamed.is_ok() && fetch.segment_retired() {
             // Retention unlinked the segment's files while the rename was in
-            // flight, and may have looked for this one before it existed.
-            let _ = compio::fs::remove_file(index_path).await;
+            // flight, and may have looked for this one before it existed. The
+            // fetch is retryable whether the remove succeeds or not.
+            let _: Option<()> = files.remove(index_path).await.ok();
             return Err(DiskFault::Retryable);
         }
         let renamed = match renamed {
-            Ok(()) => fsync_dir(partition_dir).await,
+            Ok(()) => files.sync_directory(partition_dir).await,
             Err(error) => Err(error),
         };
         renamed.map_err(|error| {
@@ -948,18 +1070,21 @@ impl RemoteSegments {
         start_offset: u64,
         staging: &str,
     ) -> Result<(), DiskFault> {
-        let mut file = compio::fs::File::create(staging)
+        let mut file = self
+            .index_files()
+            .create(staging)
             .await
-            .note_descriptor_exhaustion(|| format!("creating {staging}"))
             .map_err(|error| local_fault(staging, &error))?;
         let mut check = IndexCheck::new(start_offset, segment_size);
         let mut at = 0;
         let mut whole: Option<(String, u64)> = None;
         loop {
             let get = self.objects.get_range(key, at..at + INDEX_FETCH_CHUNK);
-            let object = compio::time::timeout(self.index_get_timeout, get)
+            let object = self
+                .runtime()
+                .timeout(self.index_get_timeout, get)
                 .await
-                .map_err(|_| {
+                .ok_or_else(|| {
                     warn!(
                         target: "iggy.partitions.diag",
                         plane = "partitions",
@@ -989,14 +1114,15 @@ impl RemoteSegments {
                 );
                 return Err(DiskFault::Tiered);
             }
-            let compio::BufResult(result, _) = file.write_all_at(object.bytes, at).await;
-            result.map_err(|error| local_fault(staging, &error))?;
+            file.write_at(object.bytes, at)
+                .await
+                .map_err(|error| local_fault(staging, &error))?;
             at += expected;
             if at == size {
                 break;
             }
         }
-        file.sync_all()
+        file.sync()
             .await
             .map_err(|error| local_fault(staging, &error))
     }
@@ -1334,17 +1460,20 @@ impl IndexFetch {
         let (done, fetched) = oneshot::channel();
         let (dropping, dropped) = oneshot::channel();
         let state = Rc::clone(&task.state);
-        compio::runtime::spawn(async move {
-            let result = remote
-                .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
-                .await;
-            task.state.succeeded.set(result.is_ok());
-            // Teardown may go on as soon as the waiters hear of the end.
-            drop(task);
-            // Every poll that waited may have reached its deadline.
-            let _ = done.send(result);
-        })
-        .detach();
+        let runtime = Rc::clone(&remote.runtime);
+        runtime.spawn(
+            async move {
+                let result = remote
+                    .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
+                    .await;
+                task.state.succeeded.set(result.is_ok());
+                // Teardown may go on as soon as the waiters hear of the end.
+                drop(task);
+                // Every poll that waited may have reached its deadline.
+                let _: Option<()> = done.send(result).ok();
+            }
+            .boxed_local(),
+        );
         Self {
             fetched: fetched.shared(),
             dropped: dropped.shared(),
@@ -1383,6 +1512,11 @@ impl Drop for IndexFetch {
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::shadow_unrelated,
+    reason = "test code stops at the first broken assumption"
+)]
 mod tests {
     use super::*;
     use bytes::Bytes;

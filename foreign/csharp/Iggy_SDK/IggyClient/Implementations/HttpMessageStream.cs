@@ -48,7 +48,7 @@ namespace Apache.Iggy.IggyClient.Implementations;
 /// <summary>
 ///     Implementation of <see cref="IIggyClient" /> that uses <see cref="HttpClient" /> to communicate with the server.
 /// </summary>
-public class HttpMessageStream : IIggyClient
+public partial class HttpMessageStream : IIggyClient
 {
     private const string Context = "csharp-sdk";
     private const int DeferredRetryIntervalMs = 50;
@@ -946,6 +946,20 @@ public class HttpMessageStream : IIggyClient
     }
 
     /// <inheritdoc />
+    public async Task<ClusterIdentity> GetClusterIdentityAsync(CancellationToken token = default)
+    {
+        var response = await _httpClient.GetAsync("/cluster/identity", token);
+        if (!response.IsSuccessStatusCode)
+        {
+            // A 404 is a server without the route, not a cluster without an identity.
+            await HandleResponseAsync(response, shouldThrowOnGetNotFound: true);
+        }
+
+        return await response.Content.ReadFromJsonAsync<ClusterIdentity>(_jsonSerializerOptions, token)
+               ?? throw new InvalidResponseException("The cluster identity answer is empty.");
+    }
+
+    /// <inheritdoc />
     public async Task RetireGeoOriginAsync(string origin, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(origin);
@@ -1048,6 +1062,12 @@ public class HttpMessageStream : IIggyClient
 
     /// <inheritdoc />
     public Task ConnectAsync(CancellationToken token = default)
+    {
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task DisconnectAsync()
     {
         return Task.CompletedTask;
     }

@@ -26,11 +26,15 @@ inputs:
     description: "Workspace directory"
     required: false
     default: "."
+  install-dependencies:
+    description: "Whether to run npm ci in the workspace"
+    required: false
+    default: "true"
 runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v6
+      uses: actions/setup-node@v7
       with:
         node-version: ${{ inputs.node-version }}
         package-manager-cache: false
@@ -40,6 +44,7 @@ runs:
       shell: bash
 
     - name: Install dependencies
+      if: inputs.install-dependencies == 'true'
       run: |
         echo "📦 Installing Node.js dependencies..."
         if [ "${{ inputs.workspace }}" != "." ]; then
