@@ -431,6 +431,22 @@ async function createUserHttp(username: string, password: string, permissions: u
   throw new Error(`failed to create user ${username}`);
 }
 
+async function retrySetup<T>(label: string, fn: () => Promise<T>, maxAttempts = 40): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 1 || attempt % 10 === 0) {
+        console.warn(`[nightmare] setup retry ${label} attempt=${attempt}: ${String(err).slice(0, 160)}`);
+      }
+      await sleep(150);
+    }
+  }
+  throw lastErr;
+}
+
 async function setupAll(): Promise<void> {
   await waitForClusterReady();
 
@@ -543,12 +559,14 @@ async function setupAll(): Promise<void> {
     messagesRequiredToSave: 1,
   });
   const secMsg = buildPayload("t_secret", "tcp", 0, 64);
-  await tcpAdmin.message.send({
-    streamId: SECRET_STREAM,
-    topicId: "t_secret",
-    partition: Partitioning.PartitionId(0),
-    messages: [{ id: secMsg.id, payload: secMsg.payloadStr }],
-  });
+  await retrySetup("seed_secret", () =>
+    tcpAdmin.message.send({
+      streamId: SECRET_STREAM,
+      topicId: "t_secret",
+      partition: Partitioning.PartitionId(0),
+      messages: [{ id: secMsg.id, payload: secMsg.payloadStr }],
+    })
+  );
 
   // Ephemeral stream initial topic
   await tcpAdmin.topic.create({
@@ -573,10 +591,10 @@ async function setupAll(): Promise<void> {
   cgAutoId = g4.id;
 
   // Join initial members so rebalancing, mono offset, and autocommit work immediately
-  await cgMembers[0].group.join({ streamId: STREAM, topicId: T_CG, groupId: cgPrimaryId });
-  await cgMembers[1].group.join({ streamId: STREAM, topicId: T_CG, groupId: cgPrimaryId });
-  await cgMonoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgMonoId });
-  await cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId });
+  await retrySetup("join_cg0", () => cgMembers[0].group.join({ streamId: STREAM, topicId: T_CG, groupId: cgPrimaryId }));
+  await retrySetup("join_cg1", () => cgMembers[1].group.join({ streamId: STREAM, topicId: T_CG, groupId: cgPrimaryId }));
+  await retrySetup("join_mono", () => cgMonoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgMonoId }));
+  await retrySetup("join_auto", () => cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId }));
 
   // RBAC test users
   roUserId = await createUserHttp(RO_USER, RO_PASS, makeStreamReadOnlyPerms(nightmareStreamId));
@@ -587,34 +605,40 @@ async function setupAll(): Promise<void> {
   for (let p = 0; p < 4; p++) {
     const b1 = buildPayload(T_CG, "tcp", 0, 256);
     const b2 = buildPayload(T_CG, "tcp", 0, 256);
-    await tcpWriterA.message.send({
-      streamId: STREAM,
-      topicId: T_CG,
-      partition: Partitioning.PartitionId(p),
-      messages: [
-        { id: b1.id, payload: b1.payloadStr },
-        { id: b2.id, payload: b2.payloadStr },
-      ],
-    });
+    await retrySetup(`seed_cg_p${p}`, () =>
+      tcpWriterA.message.send({
+        streamId: STREAM,
+        topicId: T_CG,
+        partition: Partitioning.PartitionId(p),
+        messages: [
+          { id: b1.id, payload: b1.payloadStr },
+          { id: b2.id, payload: b2.payloadStr },
+        ],
+      })
+    );
   }
   await sendScaleP0(2);
   // Seed partition 2 of T_SCALE and capture its initial checkpoint so partition_stale_checkpoint_fenced triggers fast
   const p2Seed = buildPayload(T_SCALE, "tcp", scaleEpoch, 256);
-  await tcpWriterB.message.send({
-    streamId: STREAM,
-    topicId: T_SCALE,
-    partition: Partitioning.PartitionId(2),
-    messages: [{ id: p2Seed.id, payload: p2Seed.payloadStr }],
-  });
+  await retrySetup("seed_scale_p2", () =>
+    tcpWriterB.message.send({
+      streamId: STREAM,
+      topicId: T_SCALE,
+      partition: Partitioning.PartitionId(2),
+      messages: [{ id: p2Seed.id, payload: p2Seed.payloadStr }],
+    })
+  );
   scaleActivePartTags.set(2, new Set([p2Seed.tag]));
-  const p2Poll = await tcpAuditor.message.poll({
-    streamId: STREAM,
-    topicId: T_SCALE,
-    consumer: { kind: 1, id: 702 },
-    partitionId: 2,
-    strategy: PollingStrategy.First,
-    options: { count: 4, maxWait: 0 },
-  });
+  const p2Poll = await retrySetup("poll_scale_p2", () =>
+    tcpAuditor.message.poll({
+      streamId: STREAM,
+      topicId: T_SCALE,
+      consumer: { kind: 1, id: 702 },
+      partitionId: 2,
+      strategy: PollingStrategy.First,
+      options: { count: 4, maxWait: 0 },
+    })
+  );
   const p2Cp = p2Poll.checkpoint();
   if (p2Cp) scaleActivePartCp.set(2, p2Cp);
 
