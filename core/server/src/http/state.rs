@@ -288,6 +288,85 @@ impl Drop for SentFloorRead<'_> {
     }
 }
 
+/// A quorum-confirmed linearizable metadata read barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::http) struct ConfirmedReadBarrier {
+    pub(in crate::http) view: u32,
+    pub(in crate::http) configuration_epoch: u64,
+    pub(in crate::http) read_index: u64,
+}
+
+/// Single-flight linearizable read barrier rounds on the metadata primary.
+///
+/// Mirrors [`FloorReads`]: a round already in flight may have started before a
+/// newer read arrived, so it satisfies only waiters that arrived before it was
+/// sent. Waiters arriving while a round is in flight park and share the next
+/// round once the current one finishes or drops.
+#[derive(Default)]
+pub(in crate::http) struct ReadBarriers {
+    sent: Cell<u64>,
+    in_flight: Cell<bool>,
+    ended: Cell<Option<(u64, Option<ConfirmedReadBarrier>)>>,
+    parked: RefCell<Vec<Waker>>,
+}
+
+impl ReadBarriers {
+    pub(in crate::http) async fn confirm<F>(
+        &self,
+        run: impl FnOnce() -> F,
+    ) -> Option<ConfirmedReadBarrier>
+    where
+        F: Future<Output = Option<ConfirmedReadBarrier>>,
+    {
+        let sent_before = self.sent.get();
+        loop {
+            if let Some((number, outcome)) = self.ended.get()
+                && number > sent_before
+            {
+                return outcome;
+            }
+            if !self.in_flight.get() {
+                break;
+            }
+            self.park().await;
+        }
+        let number = self.sent.get() + 1;
+        self.sent.set(number);
+        self.in_flight.set(true);
+        let sending = SentReadBarrier { barriers: self };
+        let outcome = run().await;
+        self.ended.set(Some((number, outcome)));
+        drop(sending);
+        outcome
+    }
+
+    async fn park(&self) {
+        let mut parked = false;
+        poll_fn(|context| {
+            if parked {
+                return Poll::Ready(());
+            }
+            parked = true;
+            self.parked.borrow_mut().push(context.waker().clone());
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+struct SentReadBarrier<'a> {
+    barriers: &'a ReadBarriers,
+}
+
+impl Drop for SentReadBarrier<'_> {
+    fn drop(&mut self) {
+        self.barriers.in_flight.set(false);
+        for waker in self.barriers.parked.take() {
+            waker.wake();
+        }
+    }
+}
+
 impl ForwardState {
     /// Without cluster-wide bearer key material a forwarded bearer would 401
     /// on the primary, so the middleware passes through and followers answer
@@ -338,6 +417,8 @@ pub(in crate::http) struct HttpInner {
     /// Behind `Rc` because the write path records from a detached task that
     /// outlives its handler by design (see `submit_committed`).
     pub(in crate::http) metadata_watermarks: Rc<MetadataWatermarks>,
+    /// Single-flight VSR quorum read-barrier rounds for `?consistency=linearizable`.
+    pub(in crate::http) read_barriers: ReadBarriers,
 }
 
 pub(super) struct HttpPeer {
@@ -437,6 +518,25 @@ impl HttpInner {
                 .is_some_and(VsrConsensus::is_normal)
     }
 
+    /// True when this node is eligible to serve a linearizable metadata read
+    /// locally: it is the advertised metadata primary, its consensus group is
+    /// an acting, unfenced, durable, view-start-applied primary not transferring
+    /// or observing a newer view, its storage is verified, and it is not a
+    /// sealed source of a cluster membership transition.
+    pub(in crate::http) fn can_serve_linearizable_metadata(&self) -> bool {
+        if !self.is_metadata_primary() {
+            return false;
+        }
+        let metadata = self.shard.plane.metadata();
+        if !metadata.applied_frontier().storage_verified() || metadata.is_metadata_source_sealed() {
+            return false;
+        }
+        metadata
+            .consensus
+            .as_ref()
+            .is_some_and(VsrConsensus::can_serve_linearizable_read)
+    }
+
     pub(in crate::http) fn metadata_primary_node(&self) -> Option<u8> {
         let metadata = self.shard.plane.metadata();
         let consensus = metadata.consensus.as_ref()?;
@@ -467,23 +567,27 @@ impl HttpInner {
         path_and_query: &str,
         client_ip: Option<IpAddr>,
     ) -> ReadError {
-        let location = self.metadata_primary_node().and_then(|primary| {
-            let peer = self.node_http_authority(primary)?;
-            if peer.incarnation.is_bound() {
-                Some(format!(
-                    "{}://{}{path_and_query}",
-                    self.forward.scheme, peer.endpoint
-                ))
-            } else {
-                primary_redirect_location(
-                    &self.roster,
-                    primary,
-                    self.forward.scheme,
-                    path_and_query,
-                    client_ip,
-                )
-            }
-        });
+        let self_replica = self.shard.replica_topology().self_replica_id;
+        let location = self
+            .metadata_primary_node()
+            .filter(|&primary| primary != self_replica)
+            .and_then(|primary| {
+                let peer = self.node_http_authority(primary)?;
+                if peer.incarnation.is_bound() {
+                    Some(format!(
+                        "{}://{}{path_and_query}",
+                        self.forward.scheme, peer.endpoint
+                    ))
+                } else {
+                    primary_redirect_location(
+                        &self.roster,
+                        primary,
+                        self.forward.scheme,
+                        path_and_query,
+                        client_ip,
+                    )
+                }
+            });
         location.map_or(ReadError::NotPrimary, ReadError::RedirectToPrimary)
     }
 

@@ -259,6 +259,7 @@ pub fn start(
         forward,
         metrics: metrics::HttpMetrics::init(shard_metrics_all),
         metadata_watermarks: Rc::default(),
+        read_barriers: state::ReadBarriers::default(),
     }));
     let app = router(
         state,

@@ -608,6 +608,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(new_view);
         self.status.set(Status::ViewChange);
+        self.abort_read_barrier();
         self.reset_view_change_state();
         self.unprove_superseded_merge();
         self.sent_own_start_view_change.set(true);

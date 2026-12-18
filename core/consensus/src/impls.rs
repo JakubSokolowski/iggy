@@ -44,6 +44,7 @@ use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Waker;
 use std::time::Duration;
 
 mod commit;
@@ -58,6 +59,72 @@ mod view_log;
 /// Configuration installs this process made, so work queued before an
 /// install carries a lower stamp than the install itself.
 static CONFIGURATION_INSTALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Outcome of starting a linearizable read barrier on a VSR primary.
+#[derive(Debug)]
+pub enum ReadBarrierStart {
+    /// Sole voter (`quorum_replication() <= 1`): quorum holds locally with no wire round.
+    Immediate {
+        /// View in which the read barrier was started.
+        view: u32,
+        /// Configuration epoch in which the read barrier was started.
+        configuration_epoch: u64,
+        /// Captured `commit_max` that must be applied locally before serving.
+        read_index: u64,
+    },
+    /// Multi-voter cluster: dispatch `action` (`VsrAction::SendCommit`) and wait on `round_id`.
+    Pending {
+        /// Monotonic identifier for this read barrier round.
+        round_id: u64,
+        /// View in which the read barrier was started.
+        view: u32,
+        /// Configuration epoch in which the read barrier was started.
+        configuration_epoch: u64,
+        /// Captured `commit_max` that must be applied locally before serving.
+        read_index: u64,
+        /// Broadcast `SendCommit` heartbeat to send to peers for confirmation.
+        action: VsrAction,
+    },
+}
+
+/// Current state of an in-flight linearizable read barrier round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBarrierPoll {
+    /// Quorum has not yet answered the barrier heartbeat.
+    Pending,
+    /// A replication quorum confirmed leadership in `(view, configuration_epoch)` after the
+    /// barrier heartbeat left; wait for `commit_min >= read_index` before serving.
+    Confirmed {
+        /// Confirmed view.
+        view: u32,
+        /// Confirmed configuration epoch.
+        configuration_epoch: u64,
+        /// Captured `commit_max` that must be applied locally before serving.
+        read_index: u64,
+    },
+    /// Leadership, view, configuration, or eligibility changed before confirmation.
+    Aborted,
+}
+
+/// Active linearizable read-barrier state on a VSR primary.
+#[derive(Debug, Default)]
+struct ReadBarrierState {
+    next_id: u64,
+    active: Option<ReadBarrierRound>,
+}
+
+/// Active linearizable read-barrier round awaiting fresh `CommitReply` quorum.
+#[derive(Debug)]
+struct ReadBarrierRound {
+    id: u64,
+    view: u32,
+    configuration_epoch: u64,
+    stamp: u64,
+    read_index: u64,
+    acked_mask: u32,
+    confirmed: bool,
+    wakers: Vec<Waker>,
+}
 
 /// The member index a learner holds, which no member of any group has.
 const LEARNER_MEMBER: u8 = u8::MAX;
@@ -1836,6 +1903,8 @@ where
     /// answered in this term as primary. The quorum holds while a quorum of
     /// members has a tick within the window.
     quorum_evidence: RefCell<Vec<Option<u64>>>,
+    /// Active VSR `ReadIndex` barrier state awaiting fresh `CommitReply` quorum.
+    read_barrier: RefCell<ReadBarrierState>,
     heartbeat_schedule: Cell<HeartbeatSchedule>,
     /// The heartbeat timer expired, or this replica became primary. The
     /// heartbeat leaves on the next grid tick.

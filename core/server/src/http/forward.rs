@@ -102,7 +102,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use configs::http::HttpTlsConfig;
-use consensus::{MetadataHandle, is_settled_primary};
+use consensus::MetadataHandle;
 use cyper::IntoUrl;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -923,7 +923,12 @@ pub(in crate::http) async fn answer_metadata_floor(
     ) {
         return unproven_relay(unproven);
     }
-    metadata_commit_floor(&state).map_or_else(not_admitted, |floor| {
+    let Ok(barrier) =
+        SendWrapper::new(crate::http::reads::await_linearizable_metadata_barrier(&state)).await
+    else {
+        return not_admitted();
+    };
+    metadata_commit_floor(&state, barrier).map_or_else(not_admitted, |floor| {
         (
             StatusCode::NO_CONTENT,
             [(APPLIED_OP_HEADER, HeaderValue::from(floor))],
@@ -932,25 +937,20 @@ pub(in crate::http) async fn answer_metadata_floor(
     })
 }
 
-/// This node's applied metadata op, when no metadata op acknowledged anywhere
-/// can be above it: this node is the settled primary of a view whose start it
-/// applied, with any recovered suffix applied too. A newer primary's merged
-/// log can hold ops an older view acknowledged above its commit, so its
-/// applied op becomes a floor only once it applied that log.
-///
-/// The floor also needs this node's own partition admission: a primary cut
-/// off from its quorum stops vouching when its quorum evidence expires, as
-/// its own partition requests stop. That bounds the stale window by the
-/// freshness lease, not by a quorum round, so it is not strictly
-/// linearizable.
-fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
+/// This node's applied metadata op after a quorum-confirmed read barrier, when
+/// no metadata op acknowledged anywhere can be above it.
+fn metadata_commit_floor(
+    state: &HttpInner,
+    barrier: crate::http::state::ConfirmedReadBarrier,
+) -> Option<u64> {
     let consensus = state.shard.plane.metadata().consensus.as_ref()?;
     let frontier = state.shard.plane.metadata().applied_frontier();
-    let settled = is_settled_primary(consensus)
-        && consensus.applied_view_start()
-        && consensus.commit_min() >= consensus.recovery_barrier()
+    let settled = state.can_serve_linearizable_metadata()
+        && consensus.view() == barrier.view
+        && consensus.configuration_epoch() == barrier.configuration_epoch
+        && consensus.commit_min() >= barrier.read_index
         && frontier.partition_requests_allowed(state.shard.bus.monotonic_now());
-    settled.then(|| frontier.get())
+    settled.then(|| frontier.get().max(barrier.read_index))
 }
 
 async fn forward_or_pass(state: HttpState, request: Request, next: Next) -> Response {

@@ -608,6 +608,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.status.get()
     }
 
+    /// View and monotonic counter of the last emitted or accepted heartbeat.
+    #[must_use]
+    pub const fn heartbeat_watermark(&self) -> (u32, u64) {
+        self.heartbeat_watermark.get()
+    }
+
     /// Run `f` against the pipeline.
     ///
     /// The borrow cannot escape `f`, so it cannot be held across an `.await` and

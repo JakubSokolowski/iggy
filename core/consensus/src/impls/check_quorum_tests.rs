@@ -425,3 +425,178 @@ fn given_replies_stamped_with_another_group_when_windows_pass_should_step_down()
     }
     assert_eq!(consensus.status(), Status::Recovering);
 }
+
+#[test]
+fn given_recovering_or_view_change_primary_when_starting_read_barrier_should_refuse() {
+    let consensus = primary(3);
+    assert!(consensus.can_serve_linearizable_read());
+
+    // After check-quorum step-down, status is Recovering while view is still 0 (primary-by-index).
+    consensus.begin_view_probe();
+    assert_eq!(consensus.status(), Status::Recovering);
+    assert!(consensus.is_primary());
+    assert!(!consensus.can_serve_linearizable_read());
+    assert!(consensus.start_read_barrier().is_none());
+
+    // Stranded ViewChange where view % 3 == 0 (self is primary candidate) must also refuse.
+    let vc = primary(3);
+    let _ = vc.enter_view_change(
+        PlaneKind::Metadata,
+        3,
+        ViewChangeReason::NormalHeartbeatTimeout,
+    );
+    assert_eq!(vc.status(), Status::ViewChange);
+    assert!(vc.is_primary());
+    assert!(!vc.can_serve_linearizable_read());
+    assert!(vc.start_read_barrier().is_none());
+}
+
+#[test]
+fn given_unapplied_view_start_or_recovery_barrier_when_starting_read_barrier_should_refuse() {
+    let consensus = primary(3);
+    consensus.restore_commit_state(7, 9);
+    consensus.view_start_head.set(9);
+    assert!(!consensus.applied_view_start());
+    assert!(!consensus.can_serve_linearizable_read());
+    assert!(consensus.start_read_barrier().is_none());
+
+    // Even when commit_min == commit_max == 7, an unapplied view_start_head (9) must refuse.
+    let c2 = primary(3);
+    c2.restore_commit_state(7, 7);
+    c2.view_start_head.set(9);
+    assert!(!c2.can_serve_linearizable_read());
+    assert!(c2.start_read_barrier().is_none());
+
+    // Once commit_min reaches 9, the primary is eligible.
+    c2.advance_commit_max(9);
+    c2.advance_commit_min(8);
+    c2.advance_commit_min(9);
+    assert!(c2.can_serve_linearizable_read());
+    assert!(c2.start_read_barrier().is_some());
+}
+
+#[test]
+fn given_sole_voter_when_starting_read_barrier_should_complete_immediately() {
+    let consensus = primary(1);
+    consensus.restore_commit_state(4, 5);
+    let Some(ReadBarrierStart::Immediate {
+        view,
+        configuration_epoch,
+        read_index,
+    }) = consensus.start_read_barrier()
+    else {
+        panic!("single-node cluster must complete read barrier locally");
+    };
+    assert_eq!(view, 0);
+    assert_eq!(configuration_epoch, 0);
+    assert_eq!(read_index, 5);
+}
+
+#[test]
+fn given_multi_voter_read_barrier_when_filtering_replies_should_require_fresh_eligible_quorum() {
+    let consensus = primary(5); // quorum_replication == 3 (self + 2 distinct eligible peers)
+    consensus.restore_commit_state(2, 3);
+    let waker = std::task::Waker::noop();
+
+    // Send an earlier heartbeat so we have an old stamp to replay.
+    let VsrAction::SendCommit {
+        timestamp_monotonic: old_stamp,
+        ..
+    } = consensus.commit_heartbeat(HeartbeatState::Busy)
+    else {
+        panic!("expected SendCommit");
+    };
+
+    let Some(ReadBarrierStart::Pending {
+        round_id,
+        read_index,
+        action:
+            VsrAction::SendCommit {
+                timestamp_monotonic: stamp,
+                commit,
+                ..
+            },
+        ..
+    }) = consensus.start_read_barrier()
+    else {
+        panic!("expected pending multi-voter read barrier");
+    };
+    assert_eq!(read_index, 3);
+    assert_eq!(commit, 2, "barrier heartbeat must advertise commit_min");
+    assert!(stamp > old_stamp);
+    assert_eq!(
+        consensus.poll_read_barrier(round_id, waker),
+        ReadBarrierPoll::Pending
+    );
+
+    // Reject old stamp, wrong view, wrong epoch, fenced, recovering, and duplicate peer replies.
+    consensus.handle_commit_reply(&reply(1, old_stamp));
+    consensus.handle_commit_reply(&CommitReplyEntry {
+        view: 1,
+        ..reply(1, stamp)
+    });
+    consensus.handle_commit_reply(&CommitReplyEntry {
+        configuration_epoch: 9,
+        ..reply(1, stamp)
+    });
+    consensus.handle_commit_reply(&CommitReplyEntry {
+        flags: CommitReplyEntry::ACKS_FENCED,
+        ..reply(1, stamp)
+    });
+    consensus.handle_commit_reply(&CommitReplyEntry {
+        flags: CommitReplyEntry::STORAGE_RECOVERING,
+        ..reply(2, stamp)
+    });
+    assert_eq!(
+        consensus.poll_read_barrier(round_id, waker),
+        ReadBarrierPoll::Pending
+    );
+
+    // One valid peer reply (even duplicated) is still below quorum (2 < 3).
+    consensus.handle_commit_reply(&reply(1, stamp));
+    consensus.handle_commit_reply(&reply(1, stamp));
+    assert_eq!(
+        consensus.poll_read_barrier(round_id, waker),
+        ReadBarrierPoll::Pending
+    );
+
+    // Second distinct valid peer reply completes the 3-of-5 quorum!
+    consensus.handle_commit_reply(&reply(2, stamp));
+    assert_eq!(
+        consensus.poll_read_barrier(round_id, waker),
+        ReadBarrierPoll::Confirmed {
+            view: 0,
+            configuration_epoch: 0,
+            read_index: 3,
+        }
+    );
+}
+
+#[test]
+fn given_in_flight_read_barrier_when_primary_fences_or_observes_newer_view_should_abort() {
+    let waker = std::task::Waker::noop();
+
+    // Case 1: observing a newer view aborts the in-flight barrier.
+    let c1 = primary(3);
+    let Some(ReadBarrierStart::Pending { round_id: r1, .. }) = c1.start_read_barrier() else {
+        panic!("expected pending barrier");
+    };
+    c1.observe_newer_view(1);
+    assert_eq!(c1.poll_read_barrier(r1, waker), ReadBarrierPoll::Aborted);
+
+    // Case 2: self-fencing (`vote_view > view`) aborts the in-flight barrier.
+    let c2 = primary(3);
+    let Some(ReadBarrierStart::Pending { round_id: r2, .. }) = c2.start_read_barrier() else {
+        panic!("expected pending barrier");
+    };
+    c2.vote_view.set(2);
+    assert_eq!(c2.poll_read_barrier(r2, waker), ReadBarrierPoll::Aborted);
+
+    // Case 3: stepping down to Recovering aborts the in-flight barrier.
+    let c3 = primary(3);
+    let Some(ReadBarrierStart::Pending { round_id: r3, .. }) = c3.start_read_barrier() else {
+        panic!("expected pending barrier");
+    };
+    c3.begin_view_probe();
+    assert_eq!(c3.poll_read_barrier(r3, waker), ReadBarrierPoll::Aborted);
+}

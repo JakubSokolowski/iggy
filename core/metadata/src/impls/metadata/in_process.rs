@@ -732,6 +732,16 @@ where
         self.consensus.as_ref().is_some_and(is_settled_primary)
     }
 
+    /// `true` while an open metadata transition has sealed this source
+    /// configuration, so this replica must neither admit new metadata writes
+    /// nor serve linearizable metadata reads.
+    #[must_use]
+    pub fn is_metadata_source_sealed(&self) -> bool {
+        self.consensus
+            .as_ref()
+            .is_some_and(|consensus| matches!(self.metadata_cut_seal(consensus), Some(MetadataCutSeal::Source)))
+    }
+
     /// Replicate initial root creation with a precomputed password hash.
     ///
     /// # Errors

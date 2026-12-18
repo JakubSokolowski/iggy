@@ -256,6 +256,7 @@ where
             heartbeat_watermark,
             heartbeats_sent,
             quorum_evidence,
+            read_barrier: _,
             heartbeat_schedule,
             heartbeat_due,
             group_idle,
@@ -382,6 +383,7 @@ where
             .replace(heartbeat_watermark.into_inner());
         self.heartbeats_sent.replace(heartbeats_sent.into_inner());
         self.quorum_evidence.replace(quorum_evidence.into_inner());
+        self.abort_read_barrier();
         self.heartbeat_schedule
             .replace(heartbeat_schedule.into_inner());
         self.heartbeat_due.replace(heartbeat_due.into_inner());
@@ -869,6 +871,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             heartbeat_watermark: Cell::new((0, 0)),
             heartbeats_sent: RefCell::new(VecDeque::new()),
             quorum_evidence: RefCell::new(vec![None; usize::from(replica_count)]),
+            read_barrier: RefCell::new(super::ReadBarrierState::default()),
             heartbeat_schedule: Cell::new(HeartbeatSchedule::default()),
             heartbeat_due: Cell::new(false),
             group_idle: Cell::new(false),
@@ -1521,6 +1524,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
         self.ceded_primaryship.set(true);
+        self.abort_read_barrier();
         self.timeouts
             .borrow_mut()
             .start(TimeoutKind::NormalHeartbeat);

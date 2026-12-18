@@ -15,8 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::{CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, Status, VsrAction, VsrConsensus};
+use super::{
+    CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, ReadBarrierPoll, ReadBarrierRound,
+    ReadBarrierStart, Status, VsrAction, VsrConsensus,
+};
+use iggy_binary_protocol::HeartbeatState;
+use std::task::Waker;
 
+use crate::Consensus;
 use crate::vsr_timeout::TimeoutKind;
 use crate::{
     MergeOutcome, MergeQuorums, Pipeline, PlaneKind, ReplicaLogContext, SimEventKind, dvc_iter,
@@ -146,6 +152,162 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         } else {
             (*member).max(Some(sent_tick))
         };
+        drop(evidence);
+        drop(sent);
+
+        // Advance an active linearizable read barrier only on an exact stamp match
+        // from an unfenced, non-recovering voter in the same configuration epoch.
+        let epoch = self.configuration_epoch();
+        if !entry.acks_fenced()
+            && !entry.storage_recovering()
+            && entry.configuration_epoch == epoch
+            && self.can_serve_linearizable_read()
+        {
+            let wakers = {
+                let mut state = self.read_barrier.borrow_mut();
+                if let Some(round) = state.active.as_mut()
+                    && round.view == entry.view
+                    && round.configuration_epoch == epoch
+                    && round.stamp == entry.timestamp_monotonic
+                {
+                    if let Some(bit) = 1_u32.checked_shl(u32::from(entry.replica)) {
+                        round.acked_mask |= bit;
+                    }
+                    if !round.confirmed
+                        && usize::try_from(round.acked_mask.count_ones()).unwrap_or(usize::MAX)
+                            >= self.quorum_replication()
+                    {
+                        round.confirmed = true;
+                        std::mem::take(&mut round.wakers)
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Whether this replica is eligible to start or complete a linearizable read
+    /// in its current term. Stricter than [`Self::advertised_primary_node`]:
+    /// requires an acting, unfenced, non-transferring primary with a durable
+    /// proven view whose view-start head and recovery barrier are already applied.
+    #[must_use]
+    pub fn can_serve_linearizable_read(&self) -> bool {
+        self.is_acting_primary()
+            && !self.is_transferring()
+            && !self.has_observed_newer_view()
+            && !self.view_log_unproven()
+            && !self.acks_fenced()
+            && !self.needs_superblock_persist()
+            && self.applied_view_start()
+            && self.commit_max.get() >= self.recovery_barrier()
+            && self.commit_min.get() >= self.recovery_barrier()
+    }
+
+    /// Start a VSR `ReadIndex` barrier round on the primary.
+    ///
+    /// Returns `None` if this replica is not currently eligible to serve
+    /// linearizable reads. Single-voter clusters complete locally with
+    /// [`ReadBarrierStart::Immediate`]; multi-voter clusters emit a fresh
+    /// broadcast `SendCommit` heartbeat carrying `commit_min` and wait for a
+    /// replication quorum of fresh `CommitReply` confirmations echoing that
+    /// exact stamp.
+    pub fn start_read_barrier(&self) -> Option<ReadBarrierStart> {
+        if !self.can_serve_linearizable_read() {
+            return None;
+        }
+        let view = self.view.get();
+        let configuration_epoch = self.configuration_epoch();
+        let read_index = self.commit_max.get();
+        if self.quorum_replication() <= 1 {
+            return Some(ReadBarrierStart::Immediate {
+                view,
+                configuration_epoch,
+                read_index,
+            });
+        }
+        let action = self.commit_heartbeat(HeartbeatState::Busy);
+        let VsrAction::SendCommit {
+            timestamp_monotonic: stamp,
+            ..
+        } = action
+        else {
+            unreachable!("commit_heartbeat always returns VsrAction::SendCommit");
+        };
+        let self_bit = 1_u32.checked_shl(u32::from(self.replica.get())).unwrap_or(0);
+        let (round_id, stale_wakers) = {
+            let mut state = self.read_barrier.borrow_mut();
+            let round_id = state.next_id.wrapping_add(1).max(1);
+            state.next_id = round_id;
+            let old = state.active.replace(ReadBarrierRound {
+                id: round_id,
+                view,
+                configuration_epoch,
+                stamp,
+                read_index,
+                acked_mask: self_bit,
+                confirmed: false,
+                wakers: Vec::new(),
+            });
+            (round_id, old.map_or_default(|round| round.wakers))
+        };
+        for waker in stale_wakers {
+            waker.wake();
+        }
+        Some(ReadBarrierStart::Pending {
+            round_id,
+            view,
+            configuration_epoch,
+            read_index,
+            action,
+        })
+    }
+
+    /// Poll an in-flight read barrier round, registering `waker` while pending.
+    pub fn poll_read_barrier(&self, round_id: u64, waker: &Waker) -> ReadBarrierPoll {
+        if !self.can_serve_linearizable_read() {
+            self.abort_read_barrier();
+            return ReadBarrierPoll::Aborted;
+        }
+        let mut state = self.read_barrier.borrow_mut();
+        let Some(round) = state.active.as_mut() else {
+            return ReadBarrierPoll::Aborted;
+        };
+        if round.id != round_id
+            || round.view != self.view.get()
+            || round.configuration_epoch != self.configuration_epoch()
+        {
+            return ReadBarrierPoll::Aborted;
+        }
+        if round.confirmed {
+            return ReadBarrierPoll::Confirmed {
+                view: round.view,
+                configuration_epoch: round.configuration_epoch,
+                read_index: round.read_index,
+            };
+        }
+        if !round.wakers.iter().any(|existing| existing.will_wake(waker)) {
+            round.wakers.push(waker.clone());
+        }
+        ReadBarrierPoll::Pending
+    }
+
+    /// Abort any in-flight read barrier round and wake its waiters.
+    pub fn abort_read_barrier(&self) {
+        let wakers = self
+            .read_barrier
+            .borrow_mut()
+            .active
+            .take()
+            .map_or_default(|round| round.wakers);
+        for waker in wakers {
+            waker.wake();
+        }
     }
 
     /// Start a new term as primary. Replies to earlier heartbeats no longer
@@ -153,6 +315,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub(super) fn reset_quorum_window(&self) {
         self.heartbeats_sent.borrow_mut().clear();
         self.quorum_evidence.borrow_mut().fill(None);
+        self.abort_read_barrier();
     }
 
     /// Step down when no replication quorum of members that acknowledge in this

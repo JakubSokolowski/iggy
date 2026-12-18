@@ -46,7 +46,10 @@ use std::time::Instant;
 use crate::http::error::{Consistency, ReadError};
 use crate::http::extractor::Identity;
 use crate::http::forward::metadata_floor;
-use crate::http::state::HttpInner;
+use crate::http::state::{ConfirmedReadBarrier, HttpInner};
+use consensus::{ReadBarrierPoll, ReadBarrierStart};
+use std::future::poll_fn;
+use std::task::Poll;
 use crate::responses::{NonReplicatedResponse, build_non_replicated_response};
 
 /// The per-op RBAC + consistency check itself, without the waits: run the
@@ -87,7 +90,7 @@ pub(in crate::http) fn authorize_read(
             users.authorize(|permissioner| rule(permissioner, identity.user_id))
         })
         .map_err(ReadError::Rejected)?;
-    if consistency == Consistency::Linearizable && !state.is_metadata_primary() {
+    if consistency == Consistency::Linearizable && !state.can_serve_linearizable_metadata() {
         return Err(state.not_primary_read_error(&identity.path_and_query, identity.client_ip));
     }
     Ok(())
@@ -180,36 +183,64 @@ pub(in crate::http) async fn read_whole_list<W: WireDecode>(
     request: impl Fn(WirePageQuery) -> Bytes,
     rule: impl Fn(&Permissioner, u32) -> Result<(), IggyError>,
 ) -> Result<Vec<W>, ReadError> {
+    const MAX_LINEARIZABLE_LIST_ATTEMPTS: usize = 8;
+
     gate_local_read(state, identity, consistency, code, &rule).await?;
-    let mut page = WirePageQuery {
-        limit: MAX_PAGE_LIMIT,
-        ..first
+    let max_attempts = if consistency == Consistency::Linearizable {
+        MAX_LINEARIZABLE_LIST_ATTEMPTS
+    } else {
+        1
     };
-    let mut items = Vec::new();
-    loop {
-        let NonReplicatedResponse::Bytes(bytes) = build_non_replicated_response(
-            &state.shard,
-            code,
-            &request(page.clone()),
-            Some(identity.user_id),
-            &state.roster,
-            identity.client_ip,
-            0,
-        )
-        .map_err(ReadError::Rejected)?
-        else {
-            return Err(ReadError::NotFound);
+    for _ in 0..max_attempts {
+        let snapshot_stamp = (consistency == Consistency::Linearizable).then(|| {
+            let metadata = state.shard.plane.metadata();
+            let view = metadata
+                .consensus
+                .as_ref()
+                .map_or(0, consensus::VsrConsensus::view);
+            (view, metadata.applied_frontier().get())
+        });
+        let mut page = WirePageQuery {
+            limit: MAX_PAGE_LIMIT,
+            ..first.clone()
         };
-        let reply = PageResponse::<W>::decode_from(&bytes)
-            .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
-        items.extend(reply.items);
-        let Some(next) = reply.next else {
-            return Ok(items);
-        };
-        page.cursor = Some(next);
-        yield_to_reactor().await;
-        authorize_read(state, identity, consistency, &rule)?;
+        let mut items = Vec::new();
+        loop {
+            let NonReplicatedResponse::Bytes(bytes) = build_non_replicated_response(
+                &state.shard,
+                code,
+                &request(page.clone()),
+                Some(identity.user_id),
+                &state.roster,
+                identity.client_ip,
+                0,
+            )
+            .map_err(ReadError::Rejected)?
+            else {
+                return Err(ReadError::NotFound);
+            };
+            let reply = PageResponse::<W>::decode_from(&bytes)
+                .map_err(|_| ReadError::Rejected(IggyError::InvalidCommand))?;
+            items.extend(reply.items);
+            let Some(next) = reply.next else {
+                return Ok(items);
+            };
+            page.cursor = Some(next);
+            yield_to_reactor().await;
+            authorize_read(state, identity, consistency, &rule)?;
+            if let Some((start_view, start_op)) = snapshot_stamp {
+                let metadata = state.shard.plane.metadata();
+                let current_view = metadata
+                    .consensus
+                    .as_ref()
+                    .map_or(0, consensus::VsrConsensus::view);
+                if current_view != start_view || metadata.applied_frontier().get() != start_op {
+                    break;
+                }
+            }
+        }
     }
+    Err(ReadError::MetadataFrontierUnreached)
 }
 
 /// Every gate a read served from THIS node's state has to pass, in the one
@@ -246,12 +277,122 @@ pub(in crate::http) async fn gate_local_read(
 ) -> Result<(), ReadError> {
     await_recovery_barrier(&state.shard).await?;
     authorize_read(state, identity, consistency, &rule)?;
+    if consistency == Consistency::Linearizable {
+        let barrier = await_linearizable_metadata_barrier(state).await?;
+        authorize_read(state, identity, consistency, &rule)?;
+        let term_matches = state
+            .shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .is_some_and(|consensus| {
+                consensus.view() == barrier.view
+                    && consensus.configuration_epoch() == barrier.configuration_epoch
+            });
+        if !term_matches {
+            return Err(ReadError::NotPrimary);
+        }
+    }
     if read_needs_metadata_frontier(code)
         && await_metadata_read_frontier(state, identity).await? == FrontierWait::CaughtUp
     {
         authorize_read(state, identity, consistency, &rule)?;
     }
     Ok(())
+}
+
+/// Establish a VSR quorum read barrier on the metadata primary and wait until
+/// this node's applied frontier covers the barrier's captured `read_index`.
+///
+/// Single-flight batched through [`HttpInner::read_barriers`]: concurrent reads
+/// share a round that started strictly after they arrived. Fails closed to
+/// [`ReadError::NotPrimary`] (503) if leadership, view, configuration, or
+/// quorum confirmation fails before the read budget expires.
+pub(in crate::http) async fn await_linearizable_metadata_barrier(
+    state: &HttpInner,
+) -> Result<ConfirmedReadBarrier, ReadError> {
+    state
+        .read_barriers
+        .confirm(|| run_linearizable_metadata_barrier(state))
+        .await
+        .ok_or(ReadError::NotPrimary)
+}
+
+async fn run_linearizable_metadata_barrier(state: &HttpInner) -> Option<ConfirmedReadBarrier> {
+    if !state.can_serve_linearizable_metadata() {
+        return None;
+    }
+    let frontier = state.shard.plane.metadata().applied_frontier();
+    let deadline = Instant::now() + frontier.read_budget();
+    let start = state
+        .shard
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()?
+        .start_read_barrier()?;
+    let confirmed = match start {
+        ReadBarrierStart::Immediate {
+            view,
+            configuration_epoch,
+            read_index,
+        } => ConfirmedReadBarrier {
+            view,
+            configuration_epoch,
+            read_index,
+        },
+        ReadBarrierStart::Pending {
+            round_id,
+            action,
+            ..
+        } => {
+            state.shard.send_metadata_read_barrier(action).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let wait = poll_fn(|cx| {
+                let Some(consensus) = state.shard.plane.metadata().consensus.as_ref() else {
+                    return Poll::Ready(None);
+                };
+                match consensus.poll_read_barrier(round_id, cx.waker()) {
+                    ReadBarrierPoll::Pending => Poll::Pending,
+                    ReadBarrierPoll::Aborted => Poll::Ready(None),
+                    ReadBarrierPoll::Confirmed {
+                        view,
+                        configuration_epoch,
+                        read_index,
+                    } => Poll::Ready(Some(ConfirmedReadBarrier {
+                        view,
+                        configuration_epoch,
+                        read_index,
+                    })),
+                }
+            });
+            compio::time::timeout(remaining, wait).await.ok()??
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _: FrontierWait = hold_for_frontier(
+        frontier,
+        confirmed.read_index,
+        compio::time::sleep(remaining),
+    )
+    .await
+    .ok()?;
+    if !state.can_serve_linearizable_metadata() {
+        return None;
+    }
+    let metadata = state.shard.plane.metadata();
+    let consensus = metadata.consensus.as_ref()?;
+    if consensus.view() != confirmed.view
+        || consensus.configuration_epoch() != confirmed.configuration_epoch
+        || consensus.commit_min() < confirmed.read_index
+    {
+        return None;
+    }
+    Some(confirmed)
 }
 
 /// Hold a local metadata read until this node has applied everything the
@@ -2146,6 +2287,15 @@ pub(in crate::http) mod tests {
         relay_key_material: Option<&str>,
         frontier: Arc<AppliedFrontier>,
     ) -> HttpState {
+        read_state_with_replicas(mesh, relay_key_material, frontier, 1)
+    }
+
+    fn read_state_with_replicas(
+        mesh: Option<TaggedSender>,
+        relay_key_material: Option<&str>,
+        frontier: Arc<AppliedFrontier>,
+        replicas: u8,
+    ) -> HttpState {
         install_default_crypto_provider();
         let config = Arc::new(ServerConfig::default());
         let mut prepared = crate::http::prepare(
@@ -2159,7 +2309,7 @@ pub(in crate::http) mod tests {
         let consensus = VsrConsensus::new(
             1,
             0,
-            1,
+            replicas,
             METADATA_GROUP,
             Rc::clone(&bus),
             LocalPipeline::new(),
@@ -2201,7 +2351,7 @@ pub(in crate::http) mod tests {
             metadata,
             partitions,
             PapayaShardsTable::new(),
-            PartitionConsensusConfig::new(1, ReplicaTopology::new(0, 1), bus),
+            PartitionConsensusConfig::new(1, ReplicaTopology::new(0, replicas), bus),
         );
         if let Some(sender) = mesh {
             shard.attach_senders(vec![sender]);
@@ -2220,6 +2370,7 @@ pub(in crate::http) mod tests {
             forward: prepared.forward,
             metrics: HttpMetrics::init(&[]),
             metadata_watermarks: Rc::default(),
+            read_barriers: crate::http::state::ReadBarriers::default(),
         }))
     }
 
@@ -2314,5 +2465,117 @@ pub(in crate::http) mod tests {
                 assert_eq!(outcome.is_ok(), allowed, "{reason}: {outcome:?}");
             }
         }
+    }
+
+    fn three_node_primary_state(read_budget: Duration) -> HttpState {
+        let mut state = read_state_with_replicas(
+            None,
+            None,
+            Arc::new(AppliedFrontier::new(read_budget)),
+            3,
+        );
+        let roster = Rc::get_mut(&mut Rc::get_mut(&mut state).expect("one owner").roster)
+            .expect("one roster owner");
+        roster.enabled = true;
+        roster.nodes.push(
+            configs::cluster::ResolvedClusterNode::try_from(configs::cluster::ClusterNodeConfig {
+                rack: None,
+                name: "iggy0".to_owned(),
+                ip: Some("127.0.0.1".to_owned()),
+                hostname: None,
+                advertised_address: None,
+                advertised_addresses: Vec::new(),
+                replica_id: 0,
+                ports: configs::cluster::TransportPorts {
+                    http: Some(3000),
+                    ..configs::cluster::TransportPorts::default()
+                },
+            })
+            .unwrap(),
+        );
+        state
+    }
+
+    #[compio::test]
+    async fn given_recovering_or_view_change_primary_when_reading_linearizable_should_return_503_not_self_307()
+     {
+        let state = three_node_primary_state(Duration::from_millis(80));
+        commit_user_request(
+            &state,
+            READER_CREATED_AT,
+            Operation::CreateUser,
+            &create_reader_request().to_bytes(),
+        );
+        let identity = authenticated_identity(&state, READER_ID, READER_CREATED_AT).await;
+
+        // Relinquishing leadership sets Status::Recovering while view stays 0 (self primary-by-index).
+        let consensus = state.shard.plane.metadata().consensus.as_ref().unwrap();
+        consensus.begin_view_probe();
+        assert!(state.is_metadata_primary());
+        assert!(!state.can_serve_linearizable_metadata());
+
+        let err = super::gate_local_read(
+            &state,
+            &identity,
+            super::Consistency::Linearizable,
+            iggy_binary_protocol::codes::GET_USERS_CODE,
+            |_, _| Ok(()),
+        )
+        .await
+        .expect_err("recovering primary must refuse linearizable reads");
+        assert!(
+            matches!(err, ReadError::NotPrimary),
+            "recovering self-indexed primary must return 503 NotPrimary, never 307 self-redirect"
+        );
+        assert_eq!(err.into_response().status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[compio::test]
+    async fn given_partitioned_normal_primary_when_reading_linearizable_should_fail_closed_unless_quorum_answers()
+     {
+        let state = three_node_primary_state(Duration::from_millis(80));
+        commit_user_request(
+            &state,
+            READER_CREATED_AT,
+            Operation::CreateUser,
+            &create_reader_request().to_bytes(),
+        );
+        let identity = authenticated_identity(&state, READER_ID, READER_CREATED_AT).await;
+
+        // Without any peer CommitReply (partitioned primary), linearizable read must fail closed (503).
+        let err = super::gate_local_read(
+            &state,
+            &identity,
+            super::Consistency::Linearizable,
+            iggy_binary_protocol::codes::GET_USERS_CODE,
+            |_, _| Ok(()),
+        )
+        .await
+        .expect_err("partitioned primary with no peer replies must fail closed");
+        assert!(matches!(err, ReadError::NotPrimary));
+
+        // Now start a linearizable read and answer the fresh barrier heartbeat stamp from peer 1.
+        let mut read = pin!(super::gate_local_read(
+            &state,
+            &identity,
+            super::Consistency::Linearizable,
+            iggy_binary_protocol::codes::GET_USERS_CODE,
+            |_, _| Ok(()),
+        ));
+        assert!(poll!(read.as_mut()).is_pending());
+        let consensus = state.shard.plane.metadata().consensus.as_ref().unwrap();
+        let (_, stamp) = consensus.heartbeat_watermark();
+        consensus.handle_commit_reply(&iggy_binary_protocol::CommitReplyEntry::new(
+            METADATA_GROUP,
+            0,
+            0,
+            stamp,
+            1,
+            0,
+        ));
+        assert!(
+            read.await.is_ok(),
+            "linearizable read must succeed once replication quorum confirms the barrier stamp"
+        );
     }
 }

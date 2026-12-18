@@ -215,6 +215,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return None;
         }
         self.vote_view.set(self.vote_view.get().max(view));
+        self.abort_read_barrier();
         let action = VsrAction::SendDoViewChange {
             view,
             target: self.primary_index(view),
@@ -433,6 +434,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             "beginning view probe"
         );
         self.status.set(Status::Recovering);
+        self.abort_read_barrier();
         self.probe_attempts.set(0);
         self.withdraw_view_change_vote();
         self.heartbeat_due.set(false);
@@ -465,6 +467,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub fn observe_newer_view(&self, view: u32) {
         if view > self.observed_newer_view.get() {
             self.observed_newer_view.set(view);
+            if view > self.view.get() {
+                self.abort_read_barrier();
+            }
         }
     }
 
@@ -1070,6 +1075,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
         self.ceded_primaryship.set(false);
+        self.abort_read_barrier();
         // The view's log comes from a settled primary, but until repair fills this
         // replica's holes from it the log can still lack acknowledged ops, so a
         // later view change must not count it as trusted.

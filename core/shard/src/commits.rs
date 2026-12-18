@@ -358,6 +358,73 @@ where
         }
     }
 
+    /// Broadcast a single metadata `SendCommit` heartbeat immediately for an
+    /// in-flight linearizable read barrier without colliding with the periodic
+    /// tick batch (`commit_outbox`).
+    pub async fn send_metadata_read_barrier(&self, action: consensus::VsrAction)
+    where
+        B: MessageBus,
+    {
+        let consensus::VsrAction::SendCommit {
+            view,
+            commit,
+            group,
+            timestamp_monotonic,
+            heartbeat_state,
+            target: None,
+        } = action
+        else {
+            return;
+        };
+        let (cluster, sender, entry, targets) = {
+            let planes = self.plane.inner();
+            let Some(consensus) = &planes.0.consensus else {
+                return;
+            };
+            if consensus.group() != group || !consensus.can_serve_linearizable_read() {
+                return;
+            }
+            let entry = CommitEntry::new(
+                group,
+                consensus.partition_incarnation(),
+                view,
+                commit,
+                timestamp_monotonic,
+                heartbeat_state,
+                consensus.replica(),
+                consensus.configuration_epoch(),
+            );
+            let mut targets = Vec::with_capacity(usize::from(consensus.replica_count()));
+            for member in 0..consensus.replica_count() {
+                if member == consensus.replica() {
+                    continue;
+                }
+                if let Some(peer) = consensus.members().node(member) {
+                    targets.push((member, peer));
+                }
+            }
+            (consensus.cluster(), consensus.node_id(), entry, targets)
+        };
+        for (member, peer) in targets {
+            let Some(message) = commit_batch::encode_commit_batch(cluster, sender, &[entry]) else {
+                continue;
+            };
+            let sent = self
+                .bus
+                .send_to_replica(peer, message.into_generic().into_frozen())
+                .await;
+            if sent.is_ok() {
+                self.metrics.record_commit_batch_sent(1);
+            }
+            let planes = self.plane.inner();
+            if let Some(consensus) = &planes.0.consensus
+                && consensus.group() == group
+            {
+                consensus.record_member_send(member, &sent);
+            }
+        }
+    }
+
     /// Send each peer node its queued replies, in as few frames as
     /// `[message_bus] max_message_size` allows. A frame that fails to send is
     /// dropped: the next Commit from the primary brings a new reply.
