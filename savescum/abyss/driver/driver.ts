@@ -21,6 +21,7 @@ interface ApiResp {
   json: unknown;
   view?: bigint;
   appliedOp?: bigint;
+  location?: string;
 }
 
 function parseDecimalBigInt(raw: string | null): bigint | undefined {
@@ -59,7 +60,8 @@ async function apiReq(
   body?: unknown,
   timeoutMs = 1200,
   useAuth = true,
-  check500 = true
+  check500 = true,
+  redirect: RequestRedirect = "follow"
 ): Promise<ApiResp> {
   try {
     const headers: Record<string, string> = {};
@@ -73,6 +75,7 @@ async function apiReq(
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      redirect,
       signal: AbortSignal.timeout(timeoutMs),
     });
     const text = await res.text();
@@ -99,7 +102,8 @@ async function apiReq(
     }
     const view = parseDecimalBigInt(res.headers.get("iggy-view"));
     const appliedOp = parseDecimalBigInt(res.headers.get("iggy-applied-op"));
-    return { transportOk: true, status: res.status, text, json, view, appliedOp };
+    const location = res.headers.get("location") ?? undefined;
+    return { transportOk: true, status: res.status, text, json, view, appliedOp, location };
   } catch (err) {
     return { transportOk: false, status: 0, text: String(err).slice(0, 120), json: null };
   }
@@ -995,6 +999,70 @@ function userMatchesRecord(u: TrackedUser, rec: Record<string, unknown>): boolea
   return true;
 }
 
+async function probeLinearizableUserVisibility(
+  workerId: number,
+  u: TrackedUser,
+  expected: "active" | "deleted"
+): Promise<void> {
+  for (const n of NODES) {
+    const res = await apiReq(
+      n,
+      "GET",
+      "/users?consistency=linearizable",
+      undefined,
+      1000,
+      true,
+      true,
+      "manual"
+    );
+    if (!res.transportOk) continue;
+    if (res.status === 307) {
+      sdk.reachable("linearizable_user_probe_307");
+      if (res.location && res.location.startsWith(`${n}/`)) {
+        console.error(
+          `driver[w${workerId}]: BUG linearizable_no_self_redirect node=${n} location=${res.location} view=${res.view ?? -1n}`
+        );
+        sdk.always("linearizable_no_self_redirect", false, {
+          node: n,
+          location: res.location.slice(0, 140),
+          view: (res.view ?? -1n).toString(),
+        });
+        await sdk.flush();
+      } else {
+        sdk.always("linearizable_no_self_redirect", true);
+      }
+      continue;
+    }
+    if (res.status === 503) {
+      sdk.reachable("linearizable_user_probe_503");
+      continue;
+    }
+    if (res.status !== 200 || !Array.isArray(res.json)) continue;
+
+    sdk.reachable("linearizable_user_probe_200");
+    const found = (res.json as Array<Record<string, unknown>>).some((x) => userMatchesRecord(u, x));
+    const ok = expected === "active" ? found : !found;
+    if (!ok) {
+      const floor = expected === "active" ? u.createFloor : u.deleteFloor;
+      console.error(
+        `driver[w${workerId}]: BUG linearizable_user_visibility expected=${expected} node=${n} view=${res.view ?? -1n} applied=${res.appliedOp ?? -1n} floor=${floor ?? -1n} user=${u.username} id=${u.id}`
+      );
+      sdk.always("linearizable_user_visibility", false, {
+        expected,
+        node: n,
+        username: u.username,
+        id: u.id,
+        view: (res.view ?? -1n).toString(),
+        appliedOp: (res.appliedOp ?? -1n).toString(),
+        floor: (floor ?? -1n).toString(),
+      });
+      await sdk.flush();
+      return;
+    }
+    sdk.always("linearizable_user_visibility", true);
+  }
+}
+
 async function checkUserDurable(workerId: number, u: TrackedUser, seedNode: string): Promise<void> {
   const leader = await discoverConfirmedLeader(seedNode);
   if (!leader) return;
@@ -1145,18 +1213,21 @@ async function opUserLifecycle(workerId: number): Promise<void> {
         const id = Number(obj.id ?? -1);
         const createdAt = typeof obj.created_at === "number" ? obj.created_at : undefined;
         if (id > 0) {
-          activeUsers.set(username, {
+          const created: TrackedUser = {
             id,
             username,
             password,
             createdAt,
             createFloor: res.appliedOp,
-          });
+          };
+          activeUsers.set(username, created);
           sdk.reachable("user_created");
+          await probeLinearizableUserVisibility(workerId, created, "active");
         }
       }
     } else if (pick === 1 && activeUsers.size > 0) {
       const u = sdk.randomChoice(Array.from(activeUsers.values()));
+      await probeLinearizableUserVisibility(workerId, u, "active");
       await checkUserDurable(workerId, u, node);
     } else if (pick === 2 && activeUsers.size > 0) {
       const u = sdk.randomChoice(Array.from(activeUsers.values()));
@@ -1174,6 +1245,7 @@ async function opUserLifecycle(workerId: number): Promise<void> {
         u.deleteFloor = del.appliedOp;
         deletedUsers.set(u.username, u);
         sdk.reachable("user_deleted");
+        await probeLinearizableUserVisibility(workerId, u, "deleted");
       } else if (del.transportOk && del.status === 503 && iggyErrorId(del) === 58) {
         // Proven transient rejection before consensus admission: user remains active.
       } else if (del.transportOk && del.status === 404) {
@@ -1190,6 +1262,7 @@ async function opUserLifecycle(workerId: number): Promise<void> {
       }
     } else if (deletedUsers.size > 0) {
       const u = sdk.randomChoice(Array.from(deletedUsers.values()));
+      await probeLinearizableUserVisibility(workerId, u, "deleted");
       await checkDeletedUserNotResurrected(workerId, u, node);
     }
   } finally {
