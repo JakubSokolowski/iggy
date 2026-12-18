@@ -370,8 +370,10 @@ async function waitForClusterReady(): Promise<void> {
             console.log(`[nightmare] 3-node cluster ready (HTTP+TCP) attempt=${attempt}`);
             return;
           }
-        } catch {
-          // retry
+        } catch (err) {
+          if (attempt === 1 || attempt % 20 === 0) {
+            console.error(`[nightmare] tcp readiness check failed attempt=${attempt}: ${String(err)}`);
+          }
         }
       }
     }
@@ -684,8 +686,8 @@ async function trackConsumerGroups(): Promise<void> {
         mode === 0
           ? Partitioning.PartitionId(p)
           : mode === 1
-            ? Partitioning.MessagesKey(`k_${sdk.drawInt(0, 15)}`)
-            : Partitioning.Balanced();
+            ? Partitioning.MessageKey(`k_${sdk.drawInt(0, 15)}`)
+            : Partitioning.Balanced;
       try {
         await tcpWriterA.message.send({
           streamId: STREAM,
@@ -859,7 +861,7 @@ async function trackConsumerGroups(): Promise<void> {
         } catch (err) {
           await handleTcpErr(cgMonoClient, "cg_mono_store", err);
           // Re-join or allocate a fresh monotonic group so a late commit never causes a false rollback
-          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+          if (err instanceof ResponseError && (err.errorCode === 5006 || err.errorCode === 5009)) {
             await cgMonoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgMonoId }).catch(() => {});
           } else {
             cgMonoSeq += 1;
@@ -929,7 +931,7 @@ async function trackConsumerGroups(): Promise<void> {
           sdk.reachable("cg_auto_commit_ok");
         }
       } catch (err) {
-        if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+        if (err instanceof ResponseError && (err.errorCode === 5006 || err.errorCode === 5009)) {
           await cgAutoClient.group.join({ streamId: STREAM, topicId: T_CG, groupId: cgAutoId }).catch(() => {});
         } else {
           await handleTcpErr(cgAutoClient, "cg_auto_poll", err);
@@ -1044,7 +1046,7 @@ async function trackConsumerGroups(): Promise<void> {
             sdk.reachable("cg_fence_captured");
           }
         } catch (err) {
-          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+          if (err instanceof ResponseError && (err.errorCode === 5006 || err.errorCode === 5009)) {
             cgFenceAJoined = false;
           }
           await handleTcpErr(cgFenceA, "cg_fence_init", err);
@@ -1079,7 +1081,7 @@ async function trackConsumerGroups(): Promise<void> {
             sdk.reachable("cg_fence_handover_ok");
           }
         } catch (err) {
-          if (err instanceof ResponseError && (err.code === 5006 || err.code === 5009)) {
+          if (err instanceof ResponseError && (err.errorCode === 5006 || err.errorCode === 5009)) {
             cgFenceBJoined = false;
           }
           await handleTcpErr(cgFenceB, "cg_fence_handover", err);
@@ -1415,7 +1417,7 @@ async function trackPartitionScaling(): Promise<void> {
         }
       };
       try {
-        await tcpAdmin.partition.delete({ streamId: STREAM, topicId: T_SCALE, count: 1 });
+        await tcpAdmin.partition.delete({ streamId: STREAM, topicId: T_SCALE, partitionCount: 1 });
         scalePartCount -= 1;
         recordDeleted();
         sdk.reachable("partition_deleted");
@@ -1451,7 +1453,7 @@ async function trackPartitionScaling(): Promise<void> {
     if (action === "scale_up_and_verify") {
       if (scalePartCount < 4) {
         try {
-          await tcpAdmin.partition.create({ streamId: STREAM, topicId: T_SCALE, count: 1 });
+          await tcpAdmin.partition.create({ streamId: STREAM, topicId: T_SCALE, partitionCount: 1 });
           scalePartCount += 1;
           scaleEpoch += 1;
           sdk.reachable("partition_created");
