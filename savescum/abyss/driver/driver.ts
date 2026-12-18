@@ -1448,26 +1448,28 @@ async function workerLoop(
   enabled: Record<WorkloadFeature, boolean>
 ): Promise<void> {
   if (workerId > 1) await Bun.sleep(workerId * 15);
+  const opGuide = sdk.createOpGuide();
   while (true) {
-    const actions: Array<readonly [string, Action]> = [];
-    if (enabled.send_wal_ac) {
-      actions.push(["send_wal_ac", () => opSendWalOrAc()], ["send_wal_ac", () => opSendWalOrAc()]);
-    }
-    if (enabled.seg_del) {
-      actions.push(["seg_del", () => opSegDelCycle(workerId)], ["seg_del", () => opSegDelCycle(workerId)]);
-    }
-    if (enabled.auto_commit) actions.push(["auto_commit", () => opAutoCommitCycle(workerId)]);
-    if (enabled.delete_offset) actions.push(["delete_offset", () => opDeleteConsumerOffsetCycle(workerId)]);
-    if (enabled.ephem_stream) actions.push(["ephem_stream", () => opEphemStreamCycle(workerId)]);
-    if (enabled.user_lifecycle) actions.push(["user_lifecycle", () => opUserLifecycle(workerId)]);
-    actions.push(
-      ["audit_metadata_changes", () => opAuditMetadataChanges(workerId)],
-      ["audit_wal", () => auditSimpleTopic(workerId, TOPIC_WAL)],
-      ["audit_autocommit", () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT)]
-    );
-    const [opName, action] = sdk.randomChoice(actions);
+    const weighted: Array<readonly [number, string]> = [];
+    const handlers: Record<string, Action> = {};
+    const addOp = (name: string, weight: number, fn: Action) => {
+      weighted.push([weight, name]);
+      handlers[name] = fn;
+    };
+    if (enabled.send_wal_ac) addOp("send_wal_ac", 2, () => opSendWalOrAc());
+    if (enabled.seg_del) addOp("seg_del", 2, () => opSegDelCycle(workerId));
+    if (enabled.auto_commit) addOp("auto_commit", 1, () => opAutoCommitCycle(workerId));
+    if (enabled.delete_offset) addOp("delete_offset", 1, () => opDeleteConsumerOffsetCycle(workerId));
+    if (enabled.ephem_stream) addOp("ephem_stream", 1, () => opEphemStreamCycle(workerId));
+    if (enabled.user_lifecycle) addOp("user_lifecycle", 1, () => opUserLifecycle(workerId));
+    addOp("audit_metadata_changes", 1, () => opAuditMetadataChanges(workerId));
+    addOp("audit_wal", 1, () => auditSimpleTopic(workerId, TOPIC_WAL));
+    addOp("audit_autocommit", 1, () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT));
+
+    const guided = opGuide.nextOp(Object.keys(handlers));
+    const opName = guided ?? sdk.drawWeighted(sdk.applyOpWeights(weighted));
     sdk.op(opName);
-    await action();
+    await handlers[opName]();
     await Bun.sleep(6);
   }
 }
