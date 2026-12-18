@@ -431,17 +431,15 @@ async function createUserHttp(username: string, password: string, permissions: u
   throw new Error(`failed to create user ${username}`);
 }
 
-async function retrySetup<T>(label: string, fn: () => Promise<T>, maxAttempts = 40): Promise<T> {
+async function retrySetup<T>(label: string, fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (attempt === 1 || attempt % 10 === 0) {
-        console.warn(`[nightmare] setup retry ${label} attempt=${attempt}: ${String(err).slice(0, 160)}`);
-      }
-      await sleep(150);
+      console.warn(`[nightmare] setup retry ${label} attempt=${attempt}/${maxAttempts}: ${String(err).slice(0, 200)}`);
+      await sleep(250);
     }
   }
   throw lastErr;
@@ -558,15 +556,36 @@ async function setupAll(): Promise<void> {
     segmentSize: 1024n * 1024n,
     messagesRequiredToSave: 1,
   });
+  console.log("[nightmare] setup: topics created, seeding t_secret");
   const secMsg = buildPayload("t_secret", "tcp", 0, 64);
-  await retrySetup("seed_secret", () =>
-    tcpAdmin.message.send({
-      streamId: SECRET_STREAM,
-      topicId: "t_secret",
-      partition: Partitioning.PartitionId(0),
-      messages: [{ id: secMsg.id, payload: secMsg.payloadStr }],
-    })
-  );
+  try {
+    await retrySetup("seed_secret", () =>
+      tcpAdmin.message.send({
+        streamId: SECRET_STREAM,
+        topicId: "t_secret",
+        partition: Partitioning.PartitionId(0),
+        messages: [{ id: secMsg.id, payload: secMsg.payloadStr }],
+      })
+    );
+  } catch (err) {
+    const meta = await apiReq(HTTP_NODES[0], "GET", "/cluster/metadata", undefined, { timeoutMs: 2000, check500: false });
+    const topicInfo = await apiReq(HTTP_NODES[0], "GET", `/streams/${SECRET_STREAM}/topics/t_secret`, undefined, { timeoutMs: 2000, check500: false });
+    const httpSend = await apiReq(
+      HTTP_NODES[0],
+      "POST",
+      `/streams/${SECRET_STREAM}/topics/t_secret/messages`,
+      {
+        partitioning: { kind: "partition_id", value: encodeU32LEBase64(0) },
+        messages: [{ id: Number(secMsg.id), payload: secMsg.payloadB64 }],
+      },
+      { timeoutMs: 5000, check500: false }
+    );
+    console.error(
+      `[nightmare] seed_secret failed: err=${String(err)} meta=${meta.status}:${meta.text.slice(0, 240)} topic=${topicInfo.status}:${topicInfo.text.slice(0, 240)} httpSend=${httpSend.status}:${httpSend.text.slice(0, 240)}`
+    );
+    throw err;
+  }
+  console.log("[nightmare] setup: seed_secret ok");
 
   // Ephemeral stream initial topic
   await tcpAdmin.topic.create({
