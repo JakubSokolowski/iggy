@@ -376,7 +376,7 @@ let autoCommitAckedStored = -1;
 let delOffBusy = false;
 let delOffNextCid = 600;
 let delOffCurrentCid = 0;
-let delOffState: "none" | "stored" | "deleted" = "none";
+let delOffState: "none" | "stored" | "delete_uncertain" = "none";
 let delOffExpectedVal = -1;
 const deletedOffsetCids = new Set<number>(); // CIDs whose DELETE /consumer-offsets returned 2xx -> must stay 404!
 
@@ -793,7 +793,9 @@ async function opDeleteConsumerOffsetCycle(workerId: number): Promise<void> {
           }
         }
       } else {
-        // Delete the consumer offset!
+        // Delete the consumer offset! Mark uncertain BEFORE sending so a dropped 204
+        // (e.g. under asymmetric_partition mute) never causes a false persisted_offset_durable failure.
+        delOffState = "delete_uncertain";
         const res = await apiReq(
           node,
           "DELETE",
@@ -806,6 +808,24 @@ async function opDeleteConsumerOffsetCycle(workerId: number): Promise<void> {
           delOffState = "none";
           sdk.reachable("deloff_deleted");
         }
+      }
+    } else if (delOffState === "delete_uncertain") {
+      // Reconcile an earlier ambiguous DELETE: either 2xx or 404 confirms deletion.
+      const res = await apiReq(
+        node,
+        "DELETE",
+        `/streams/${STREAM_NAME}/topics/${TOPIC_WAL}/consumer-offsets/${delOffCurrentCid}?partition_id=0`,
+        undefined,
+        1000
+      );
+      if (res.transportOk && res.status >= 200 && res.status < 300) {
+        deletedOffsetCids.add(delOffCurrentCid);
+        delOffState = "none";
+        sdk.reachable("deloff_deleted");
+      } else if (res.transportOk && res.status === 404) {
+        deletedOffsetCids.add(delOffCurrentCid);
+        delOffState = "none";
+        sdk.reachable("deloff_delete_404_reconciled");
       }
     }
 
@@ -1429,19 +1449,24 @@ async function workerLoop(
 ): Promise<void> {
   if (workerId > 1) await Bun.sleep(workerId * 15);
   while (true) {
-    const actions: Action[] = [];
-    if (enabled.send_wal_ac) actions.push(() => opSendWalOrAc(), () => opSendWalOrAc());
-    if (enabled.seg_del) actions.push(() => opSegDelCycle(workerId), () => opSegDelCycle(workerId));
-    if (enabled.auto_commit) actions.push(() => opAutoCommitCycle(workerId));
-    if (enabled.delete_offset) actions.push(() => opDeleteConsumerOffsetCycle(workerId));
-    if (enabled.ephem_stream) actions.push(() => opEphemStreamCycle(workerId));
-    if (enabled.user_lifecycle) actions.push(() => opUserLifecycle(workerId));
+    const actions: Array<readonly [string, Action]> = [];
+    if (enabled.send_wal_ac) {
+      actions.push(["send_wal_ac", () => opSendWalOrAc()], ["send_wal_ac", () => opSendWalOrAc()]);
+    }
+    if (enabled.seg_del) {
+      actions.push(["seg_del", () => opSegDelCycle(workerId)], ["seg_del", () => opSegDelCycle(workerId)]);
+    }
+    if (enabled.auto_commit) actions.push(["auto_commit", () => opAutoCommitCycle(workerId)]);
+    if (enabled.delete_offset) actions.push(["delete_offset", () => opDeleteConsumerOffsetCycle(workerId)]);
+    if (enabled.ephem_stream) actions.push(["ephem_stream", () => opEphemStreamCycle(workerId)]);
+    if (enabled.user_lifecycle) actions.push(["user_lifecycle", () => opUserLifecycle(workerId)]);
     actions.push(
-      () => opAuditMetadataChanges(workerId),
-      () => auditSimpleTopic(workerId, TOPIC_WAL),
-      () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT)
+      ["audit_metadata_changes", () => opAuditMetadataChanges(workerId)],
+      ["audit_wal", () => auditSimpleTopic(workerId, TOPIC_WAL)],
+      ["audit_autocommit", () => auditSimpleTopic(workerId, TOPIC_AUTOCOMMIT)]
     );
-    const action = sdk.randomChoice(actions);
+    const [opName, action] = sdk.randomChoice(actions);
+    sdk.op(opName);
     await action();
     await Bun.sleep(6);
   }
