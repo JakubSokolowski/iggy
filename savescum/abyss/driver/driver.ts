@@ -19,6 +19,19 @@ interface ApiResp {
   status: number;
   text: string;
   json: unknown;
+  view?: bigint;
+  appliedOp?: bigint;
+}
+
+function parseDecimalBigInt(raw: string | null): bigint | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return undefined;
+  }
 }
 
 function fnv1a32(input: string): string {
@@ -84,7 +97,9 @@ async function apiReq(
     } else if (check500 && res.status >= 200 && res.status < 300) {
       sdk.always("no_http_500", true);
     }
-    return { transportOk: true, status: res.status, text, json };
+    const view = parseDecimalBigInt(res.headers.get("iggy-view"));
+    const appliedOp = parseDecimalBigInt(res.headers.get("iggy-applied-op"));
+    return { transportOk: true, status: res.status, text, json, view, appliedOp };
   } catch (err) {
     return { transportOk: false, status: 0, text: String(err).slice(0, 120), json: null };
   }
@@ -363,16 +378,19 @@ let ephemBusy = false;
 const ephemStaleTags = new Set<string>();
 const ephemCurrentTags = new Set<string>();
 
-// 6. Users lifecycle tracker (create -> verify -> delete -> no resurrect on leader/same node after crash)
+// 6. Users lifecycle tracker (create -> verify -> delete -> no resurrect on confirmed leader)
 let userBusy = false;
 let userSeq = 0;
 interface TrackedUser {
   id: number;
   username: string;
   password: string;
-  deletedOnNode?: string;
+  createdAt?: number;
+  createFloor?: bigint;
+  deleteFloor?: bigint;
 }
 const activeUsers = new Map<string, TrackedUser>();
+const pendingDeletes = new Map<string, TrackedUser>();
 const deletedUsers = new Map<string, TrackedUser>();
 
 // 7. /metadata/changes immutability tracker
@@ -878,11 +896,238 @@ async function opEphemStreamCycle(workerId: number): Promise<void> {
   }
 }
 
+interface ConfirmedLeader {
+  url: string;
+  replicaId: number;
+  view?: bigint;
+}
+
+async function discoverConfirmedLeader(seedNode: string): Promise<ConfirmedLeader | null> {
+  const meta = await apiReq(seedNode, "GET", "/cluster/metadata", undefined, 800);
+  if (!meta.transportOk || meta.status !== 200 || !meta.json || typeof meta.json !== "object") {
+    return null;
+  }
+  const nodesArr = (meta.json as Record<string, unknown>).nodes;
+  if (!Array.isArray(nodesArr)) return null;
+  const ldr = (nodesArr as Array<Record<string, unknown>>).find((x) => x.role === "leader");
+  if (!ldr || typeof ldr.ip !== "string" || typeof ldr.replica_id !== "number") return null;
+  const candidateUrl = `http://${ldr.ip}:3000`;
+  if (!NODES.includes(candidateUrl)) return null;
+
+  // Confirm the candidate itself agrees it is leader for that same replica_id.
+  const selfMeta =
+    candidateUrl === seedNode
+      ? meta
+      : await apiReq(candidateUrl, "GET", "/cluster/metadata", undefined, 800);
+  if (!selfMeta.transportOk || selfMeta.status !== 200 || !selfMeta.json || typeof selfMeta.json !== "object") {
+    return null;
+  }
+  const selfNodes = (selfMeta.json as Record<string, unknown>).nodes;
+  if (!Array.isArray(selfNodes)) return null;
+  const selfLdr = (selfNodes as Array<Record<string, unknown>>).find(
+    (x) => x.role === "leader" && x.replica_id === ldr.replica_id && x.ip === ldr.ip
+  );
+  if (!selfLdr) return null;
+  return { url: candidateUrl, replicaId: ldr.replica_id, view: selfMeta.view };
+}
+
+async function confirmMetadataBarrier(
+  leaderUrl: string
+): Promise<{ view: bigint; appliedOp: bigint } | null> {
+  const res = await apiReq(
+    leaderUrl,
+    "PUT",
+    `/streams/${STREAM_NAME}`,
+    { name: STREAM_NAME },
+    2000
+  );
+  if (!res.transportOk || (res.status !== 200 && res.status !== 204)) return null;
+  if (res.view === undefined || res.appliedOp === undefined) return null;
+  return { view: res.view, appliedOp: res.appliedOp };
+}
+
+function iggyErrorId(resp: ApiResp): number | undefined {
+  if (!resp.json || typeof resp.json !== "object") return undefined;
+  const id = (resp.json as Record<string, unknown>).id;
+  return typeof id === "number" ? id : undefined;
+}
+
+async function reconcilePendingDeletes(seedNode: string): Promise<void> {
+  if (pendingDeletes.size === 0) return;
+  let url = "/metadata/changes?from=earliest&limit=200";
+  for (let page = 0; page < 25; page++) {
+    const res = await apiReq(seedNode, "GET", url, undefined, 1200);
+    if (!res.transportOk || res.status !== 200 || !res.json || typeof res.json !== "object") return;
+    const obj = res.json as Record<string, unknown>;
+    const records = Array.isArray(obj.records)
+      ? (obj.records as Array<Record<string, unknown>>)
+      : [];
+    for (const rec of records) {
+      if (rec.group !== "users" || rec.kind !== "user_deleted") continue;
+      const username = typeof rec.username === "string" ? rec.username : "";
+      const pending = pendingDeletes.get(username);
+      if (!pending) continue;
+      if (typeof rec.user_id === "number" && rec.user_id !== pending.id) continue;
+      if (
+        pending.createdAt !== undefined &&
+        typeof rec.user_created_at === "number" &&
+        rec.user_created_at !== pending.createdAt
+      ) {
+        continue;
+      }
+      pendingDeletes.delete(username);
+      pending.deleteFloor = typeof rec.op === "number" ? BigInt(rec.op) : undefined;
+      deletedUsers.set(username, pending);
+      sdk.reachable("user_delete_reconciled");
+    }
+    if (pendingDeletes.size === 0) return;
+    if (obj.has_more !== true || typeof obj.next !== "string" || obj.next.length === 0) return;
+    url = `/metadata/changes?after=${encodeURIComponent(obj.next)}&limit=200`;
+  }
+}
+
+function userMatchesRecord(u: TrackedUser, rec: Record<string, unknown>): boolean {
+  if (rec.username !== u.username) return false;
+  if (typeof rec.id === "number" && rec.id !== u.id) return false;
+  if (u.createdAt !== undefined && typeof rec.created_at === "number" && rec.created_at !== u.createdAt) {
+    return false;
+  }
+  return true;
+}
+
+async function checkUserDurable(workerId: number, u: TrackedUser, seedNode: string): Promise<void> {
+  const leader = await discoverConfirmedLeader(seedNode);
+  if (!leader) return;
+  const list = await apiReq(leader.url, "GET", "/users?consistency=linearizable", undefined, 1000);
+  if (!list.transportOk || list.status !== 200 || !Array.isArray(list.json)) return;
+  const found = (list.json as Array<Record<string, unknown>>).some((x) => userMatchesRecord(u, x));
+  if (found) {
+    sdk.always("user_durable", true);
+    return;
+  }
+
+  // Suspected durability loss: bracket a fresh linearizable read on `leader`
+  // with quorum-committed metadata barriers in a single unbroken view so a
+  // partitioned/deposed primary cannot cause a false positive.
+  const b1 = await confirmMetadataBarrier(leader.url);
+  if (!b1) return;
+  const selfLeader = await discoverConfirmedLeader(leader.url);
+  if (!selfLeader || selfLeader.url !== leader.url || selfLeader.view !== b1.view) return;
+  const list2 = await apiReq(leader.url, "GET", "/users?consistency=linearizable", undefined, 1500);
+  const b2 = await confirmMetadataBarrier(leader.url);
+  if (!b2 || b2.view !== b1.view) return;
+  if (!list2.transportOk || list2.status !== 200 || !Array.isArray(list2.json)) return;
+  if (list2.view !== undefined && list2.view !== b1.view) return;
+  if (list2.appliedOp !== undefined && list2.appliedOp < b1.appliedOp) return;
+
+  const found2 = (list2.json as Array<Record<string, unknown>>).some((x) => userMatchesRecord(u, x));
+  if (!found2) {
+    console.error(
+      `driver[w${workerId}]: BUG user_durable node=${leader.url} view=${b1.view} applied=${list2.appliedOp ?? -1n} missingUser=${u.username} id=${u.id}`
+    );
+    sdk.always("user_durable", false, {
+      node: leader.url,
+      username: u.username,
+      id: u.id,
+      view: b1.view.toString(),
+      appliedOp: (list2.appliedOp ?? -1n).toString(),
+    });
+    await sdk.flush();
+    return;
+  }
+  sdk.always("user_durable", true);
+}
+
+async function checkDeletedUserNotResurrected(
+  workerId: number,
+  u: TrackedUser,
+  seedNode: string
+): Promise<void> {
+  const leader = await discoverConfirmedLeader(seedNode);
+  if (!leader) return;
+  const login = await apiReq(
+    leader.url,
+    "POST",
+    "/users/login",
+    { username: u.username, password: u.password },
+    1000,
+    false
+  );
+  if (!login.transportOk) return;
+  if (login.status === 400 && iggyErrorId(login) === 42) {
+    if (
+      u.deleteFloor === undefined ||
+      login.appliedOp === undefined ||
+      login.appliedOp >= u.deleteFloor
+    ) {
+      sdk.always("deleted_user_resurrected_on_leader", true);
+    }
+    return;
+  }
+  if (login.status !== 200) return;
+
+  // Suspected resurrection: confirm `leader` is the quorum-backed primary in
+  // one unbroken view using metadata barriers before and after a fresh probe.
+  const b1 = await confirmMetadataBarrier(leader.url);
+  if (!b1) return;
+  const selfLeader = await discoverConfirmedLeader(leader.url);
+  if (!selfLeader || selfLeader.url !== leader.url || selfLeader.view !== b1.view) return;
+  const login2 = await apiReq(
+    leader.url,
+    "POST",
+    "/users/login",
+    { username: u.username, password: u.password },
+    1500,
+    false
+  );
+  const b2 = await confirmMetadataBarrier(leader.url);
+  if (!b2 || b2.view !== b1.view) return;
+  if (!login2.transportOk) return;
+  if (login2.view !== undefined && login2.view !== b1.view) return;
+  if (login2.appliedOp !== undefined && login2.appliedOp < b1.appliedOp) return;
+
+  if (login2.status === 200) {
+    console.error(
+      `driver[w${workerId}]: BUG deleted_user_resurrected_on_leader node=${leader.url} view=${b1.view} applied=${login2.appliedOp ?? -1n} user=${u.username} id=${u.id}`
+    );
+    sdk.always("deleted_user_resurrected_on_leader", false, {
+      node: leader.url,
+      username: u.username,
+      id: u.id,
+      view: b1.view.toString(),
+      appliedOp: (login2.appliedOp ?? -1n).toString(),
+    });
+    await sdk.flush();
+  } else if (login2.status === 400 && iggyErrorId(login2) === 42) {
+    sdk.always("deleted_user_resurrected_on_leader", true);
+  }
+}
+
+async function auditUsers(workerId: number): Promise<void> {
+  if (userBusy) return;
+  userBusy = true;
+  try {
+    const seedNode = sdk.randomChoice(NODES);
+    await reconcilePendingDeletes(seedNode);
+    for (const u of activeUsers.values()) {
+      await checkUserDurable(workerId, u, seedNode);
+    }
+    for (const u of deletedUsers.values()) {
+      await checkDeletedUserNotResurrected(workerId, u, seedNode);
+    }
+  } finally {
+    userBusy = false;
+  }
+}
+
 async function opUserLifecycle(workerId: number): Promise<void> {
   if (userBusy) return;
   userBusy = true;
   try {
     const node = sdk.randomChoice(NODES);
+    if (pendingDeletes.size > 0) {
+      await reconcilePendingDeletes(node);
+    }
     const pick = sdk.randomInt(4);
     if (pick === 0 && activeUsers.size < 4) {
       userSeq += 1;
@@ -896,71 +1141,56 @@ async function opUserLifecycle(workerId: number): Promise<void> {
         1200
       );
       if (res.transportOk && (res.status === 200 || res.status === 201) && res.json && typeof res.json === "object") {
-        const id = Number((res.json as Record<string, unknown>).id ?? -1);
+        const obj = res.json as Record<string, unknown>;
+        const id = Number(obj.id ?? -1);
+        const createdAt = typeof obj.created_at === "number" ? obj.created_at : undefined;
         if (id > 0) {
-          activeUsers.set(username, { id, username, password });
+          activeUsers.set(username, {
+            id,
+            username,
+            password,
+            createdAt,
+            createFloor: res.appliedOp,
+          });
           sdk.reachable("user_created");
         }
       }
     } else if (pick === 1 && activeUsers.size > 0) {
       const u = sdk.randomChoice(Array.from(activeUsers.values()));
-      // Check user durability against the metadata leader (any node that claims role=leader) to avoid transient async follower lag
-      const meta = await apiReq(node, "GET", "/cluster/metadata", undefined, 800);
-      let checkNode = node;
-      if (meta.transportOk && meta.status === 200 && meta.json && typeof meta.json === "object") {
-        const nodesArr = (meta.json as Record<string, unknown>).nodes;
-        if (Array.isArray(nodesArr)) {
-          const ldr = (nodesArr as Array<Record<string, unknown>>).find((x) => x.role === "leader");
-          if (ldr && typeof ldr.ip === "string") checkNode = `http://${ldr.ip}:3000`;
-        }
-      }
-      const list = await apiReq(checkNode, "GET", "/users", undefined, 1000);
-      if (list.transportOk && list.status === 200 && Array.isArray(list.json)) {
-        const found = (list.json as Array<Record<string, unknown>>).some((x) => x.username === u.username);
-        if (!found) {
-          console.error(`driver[w${workerId}]: BUG user_durable node=${checkNode} missingUser=${u.username} id=${u.id}`);
-          sdk.always("user_durable", false, { node: checkNode, username: u.username, id: u.id });
-          await sdk.flush();
-          return;
-        }
-        sdk.always("user_durable", true);
-      }
+      await checkUserDurable(workerId, u, node);
     } else if (pick === 2 && activeUsers.size > 0) {
       const u = sdk.randomChoice(Array.from(activeUsers.values()));
-      const del = await apiReq(node, "DELETE", `/users/${u.id}`, undefined, 1200);
+      // Delete by unique username (never numeric ID, which slab allocation reuses).
+      const del = await apiReq(
+        node,
+        "DELETE",
+        `/users/${encodeURIComponent(u.username)}`,
+        undefined,
+        1200
+      );
       if (del.transportOk && (del.status === 200 || del.status === 204)) {
         activeUsers.delete(u.username);
-        u.deletedOnNode = node;
+        pendingDeletes.delete(u.username);
+        u.deleteFloor = del.appliedOp;
         deletedUsers.set(u.username, u);
         sdk.reachable("user_deleted");
+      } else if (del.transportOk && del.status === 503 && iggyErrorId(del) === 58) {
+        // Proven transient rejection before consensus admission: user remains active.
+      } else if (del.transportOk && del.status === 404) {
+        // First-attempt 404 on an active user could be real durability loss: keep
+        // active and run the authoritative durability check immediately.
+        await checkUserDurable(workerId, u, node);
+      } else {
+        // Transport drop/reset/timeout or 502/504: detached DELETE may still
+        // commit on the server. Move out of activeUsers into pendingDeletes so
+        // it cannot false-positive `user_durable`, and reconcile via metadata log.
+        activeUsers.delete(u.username);
+        pendingDeletes.set(u.username, u);
+        sdk.reachable("user_delete_ambiguous");
       }
     } else if (deletedUsers.size > 0) {
       const u = sdk.randomChoice(Array.from(deletedUsers.values()));
-      // Check deleted user does NOT resurrect on the leader!
-      const meta = await apiReq(node, "GET", "/cluster/metadata", undefined, 800);
-      let checkNode = u.deletedOnNode ?? node;
-      if (meta.transportOk && meta.status === 200 && meta.json && typeof meta.json === "object") {
-        const nodesArr = (meta.json as Record<string, unknown>).nodes;
-        if (Array.isArray(nodesArr)) {
-          const ldr = (nodesArr as Array<Record<string, unknown>>).find((x) => x.role === "leader");
-          if (ldr && typeof ldr.ip === "string") checkNode = `http://${ldr.ip}:3000`;
-        }
-      }
-      const login = await apiReq(
-        checkNode,
-        "POST",
-        "/users/login",
-        { username: u.username, password: u.password },
-        1000,
-        false
-      );
-      if (login.transportOk && login.status === 200) {
-        console.error(`driver[w${workerId}]: BUG deleted_user_resurrected_on_leader node=${checkNode} user=${u.username} id=${u.id}`);
-        sdk.always("deleted_user_resurrected_on_leader", false, { node: checkNode, username: u.username, id: u.id });
-        await sdk.flush();
-      } else if (login.transportOk && (login.status === 401 || login.status === 404 || login.status === 400)) {
-        sdk.always("deleted_user_resurrected_on_leader", true);
-      }
+      await checkDeletedUserNotResurrected(workerId, u, node);
     }
   } finally {
     userBusy = false;
@@ -1123,6 +1353,7 @@ if (prepared.engine === "legacy") {
           await opAuditMetadataChanges(w);
           await auditSimpleTopic(w, TOPIC_WAL);
           await auditSimpleTopic(w, TOPIC_AUTOCOMMIT);
+          await auditUsers(w);
         },
       },
     },
