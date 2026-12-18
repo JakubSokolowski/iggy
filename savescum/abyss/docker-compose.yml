@@ -2,7 +2,9 @@ name: iggy-hunt-abyss
 
 services:
   iggy0:
-    image: apache/iggy:latest
+    build:
+      context: ../..
+      dockerfile: savescum/server/Dockerfile
     command: ["--replica-id", "0", "--with-default-root-credentials"]
     environment:
       IGGY_PATH: "/data/iggy"
@@ -56,7 +58,9 @@ services:
       - "3000:3000"
 
   iggy1:
-    image: apache/iggy:latest
+    build:
+      context: ../..
+      dockerfile: savescum/server/Dockerfile
     command: ["--replica-id", "1", "--with-default-root-credentials"]
     environment:
       IGGY_PATH: "/data/iggy"
@@ -108,7 +112,9 @@ services:
       - iggy1_data:/data
 
   iggy2:
-    image: apache/iggy:latest
+    build:
+      context: ../..
+      dockerfile: savescum/server/Dockerfile
     command: ["--replica-id", "2", "--with-default-root-credentials"]
     environment:
       IGGY_PATH: "/data/iggy"
