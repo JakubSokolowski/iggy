@@ -39,6 +39,10 @@ pub struct FileStorage {
     file: RefCell<compio::fs::File>,
     write_offset: Cell<u64>,
     path: PathBuf,
+    #[cfg(test)]
+    fail_next_fsync: Cell<Option<io::ErrorKind>>,
+    #[cfg(test)]
+    fail_next_truncate: Cell<Option<io::ErrorKind>>,
 }
 
 impl FileStorage {
@@ -61,6 +65,10 @@ impl FileStorage {
             file: RefCell::new(file),
             write_offset: Cell::new(len),
             path: path.to_path_buf(),
+            #[cfg(test)]
+            fail_next_fsync: Cell::new(None),
+            #[cfg(test)]
+            fail_next_truncate: Cell::new(None),
         })
     }
 
@@ -73,6 +81,10 @@ impl FileStorage {
             file: RefCell::new(file),
             write_offset: Cell::new(len),
             path: path.to_path_buf(),
+            #[cfg(test)]
+            fail_next_fsync: Cell::new(None),
+            #[cfg(test)]
+            fail_next_truncate: Cell::new(None),
         })
     }
 
@@ -89,6 +101,10 @@ impl FileStorage {
     /// # Errors
     /// Returns an I/O error if the descriptor cannot be cloned, truncated, or synced.
     pub(crate) async fn truncate(&self, len: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = self.fail_next_truncate.take() {
+            return Err(io::Error::from(kind));
+        }
         let file = self.file();
         truncate_file(&file, len).await?;
         self.write_offset.set(len);
@@ -100,7 +116,21 @@ impl FileStorage {
     /// # Errors
     /// Returns an I/O error if sync fails.
     pub async fn fsync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = self.fail_next_fsync.take() {
+            return Err(io::Error::from(kind));
+        }
         self.file().sync_data().await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_fsync_error(&self, kind: io::ErrorKind) {
+        self.fail_next_fsync.set(Some(kind));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_truncate_error(&self, kind: io::ErrorKind) {
+        self.fail_next_truncate.set(Some(kind));
     }
 
     /// Positional read into `buf`. Returns the buffer with data filled in.
@@ -236,6 +266,8 @@ mod tests {
             file: RefCell::new(read_only),
             write_offset: Cell::new(0),
             path,
+            fail_next_fsync: Cell::new(None),
+            fail_next_truncate: Cell::new(None),
         };
         let error = storage.write_append(vec![0xAB_u8; 64]).await.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(Errno::EBADF as i32));

@@ -241,6 +241,18 @@ pub struct PrepareJournal {
     /// the journal's own defense so no future caller can reintroduce the
     /// race silently.
     drain_in_flight: Cell<bool>,
+    /// True while an `append()` is mutating the WAL (or rolling back a failed
+    /// append). Prevents concurrent appends or rewrites from interleaving across
+    /// `write_append`/`fsync`/`truncate` awaits and writing past an unconfirmed
+    /// region.
+    append_in_flight: Cell<bool>,
+    /// Last confirmed durable EOF offset whenever an `append()` has started
+    /// writing bytes past it and has not yet completed either `fsync()` or
+    /// `truncate(boundary) + sync_all()`. While `Some(boundary)`, no subsequent
+    /// `append()` may write past `boundary` until `truncate(boundary)` succeeds,
+    /// preventing a failed `fsync()` (or cancelled append) from leaving a
+    /// mid-file zero/corrupt hole sealed behind later committed entries.
+    pending_truncate: Cell<Option<u64>>,
     temporary_file_gate: Arc<Mutex<()>>,
     /// Number of slots in the in-memory index; ops map to `op % slot_count`.
     /// [`DEFAULT_SLOT_COUNT`] unless the operator overrode it. Larger values
@@ -789,6 +801,8 @@ impl PrepareJournal {
             snapshot_op: Cell::new(snapshot_op),
             poisoned: OnceCell::new(),
             drain_in_flight: Cell::new(false),
+            append_in_flight: Cell::new(false),
+            pending_truncate: Cell::new(None),
             temporary_file_gate: Arc::new(Mutex::new(())),
             slot_count,
             unsealed_entries,
@@ -1142,6 +1156,24 @@ impl PrepareJournal {
         if let Err(error) = self.storage.reopen().await {
             return Err(self.poison(stages.reopen, error));
         }
+        // The rewritten WAL holds only previously indexed entries, so any
+        // unconfirmed tail on the replaced inode is gone.
+        self.pending_truncate.set(None);
+        Ok(())
+    }
+
+    /// Re-establish the last confirmed durable EOF before appending new bytes.
+    ///
+    /// If a prior `append()` failed (e.g. `fsync` returned `EIO`) or was
+    /// cancelled after writing bytes, and immediate rollback also failed, the
+    /// WAL file and/or `write_offset` may sit past the last confirmed entry.
+    /// Truncating back to `boundary` and syncing before the next append ensures
+    /// no new entry can ever land after an unconfirmed/zeroed region.
+    async fn repair_pending_truncate(&self) -> io::Result<()> {
+        if let Some(boundary) = self.pending_truncate.get() {
+            self.storage.truncate(boundary).await?;
+            self.pending_truncate.set(None);
+        }
         Ok(())
     }
 }
@@ -1169,10 +1201,10 @@ impl Journal for PrepareJournal {
         }
         // Shares the drain guard: both rewrite the same WAL
         // path, so letting them overlap would race the swap.
-        if self.drain_in_flight.replace(true) {
+        if self.append_in_flight.get() || self.drain_in_flight.replace(true) {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
-                "drain or truncate already in flight: concurrent rewrites would race the WAL",
+                "drain, append, or truncate already in flight: concurrent mutations would race the WAL",
             ));
         }
         let _guard = DrainInFlightGuard(&self.drain_in_flight);
@@ -1293,12 +1325,12 @@ impl Journal for PrepareJournal {
         if let Some(state) = self.poisoned.get() {
             return Err(Self::poisoned_io_error(state));
         }
-        // Overlapping drains would read stale offsets through the winner's
-        // reopened fd. Refuse them before any WAL bytes move.
-        if self.drain_in_flight.replace(true) {
+        // Overlapping drains or appends would race the WAL rewrite and offsets.
+        // Refuse them before any WAL bytes move.
+        if self.append_in_flight.get() || self.drain_in_flight.replace(true) {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
-                "drain already in flight: concurrent drains would race the WAL rewrite",
+                "drain or append already in flight: concurrent mutations would race the WAL",
             ));
         }
         let _drain_guard = DrainInFlightGuard(&self.drain_in_flight);
@@ -1382,6 +1414,13 @@ impl Journal for PrepareJournal {
         if let Some(state) = self.poisoned.get() {
             return Err(Self::poisoned_io_error(state));
         }
+        if self.drain_in_flight.get() || self.append_in_flight.replace(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "append or rewrite already in flight: concurrent mutations would race the WAL",
+            ));
+        }
+        let _append_guard = DrainInFlightGuard(&self.append_in_flight);
         let header = *entry.header();
         let slot = slot_for_op(header.op, self.slot_count);
 
@@ -1426,6 +1465,11 @@ impl Journal for PrepareJournal {
             }
         }
 
+        // If a previous append failed (e.g. `fsync` returned `EIO`) or was
+        // cancelled and its immediate rollback also failed, restore the last
+        // confirmed durable boundary before writing new bytes.
+        self.repair_pending_truncate().await?;
+
         // `truncate_or_fail` classifies any post-`pos` trailing region
         // larger than `MAX_ENTRY_SIZE` as mid-file damage rather than a
         // torn tail. That classification is only sound because this WAL
@@ -1441,14 +1485,56 @@ impl Journal for PrepareJournal {
              truncate_or_fail relies on this (got {} bytes)",
             header.size
         );
+        // Arm the rollback boundary before awaiting I/O so both an I/O error
+        // (including `fsync` failing after a buffered `write_append` succeeded)
+        // and caller cancellation force truncation back to `rollback_offset`
+        // before any later entry can be appended. Without this, a failed
+        // `fsync` leaves `write_offset` advanced across a region whose page
+        // cache writeback failed, letting a later retry seal a mid-file hole
+        // that permanently bricks recovery.
+        let rollback_offset = self.storage.file_len();
+        self.pending_truncate.set(Some(rollback_offset));
+
         // Hand the message's owned aligned buffer straight to compio: avoids a
         // per-append heap alloc + memcpy of up to MAX_ENTRY_SIZE bytes on the
-        // consensus replicate hot path. `Owned` already implements `IoBuf`, so
-        // `write_append` consumes it without copying, reserving its file
-        // offset synchronously and returning it so the index records the
-        // exact bytes written even when two appends interleave.
-        let offset = self.storage.write_append(entry.into_owned()).await?;
-        self.storage.fsync().await?;
+        // consensus replicate hot path.
+        let write_result = self.storage.write_append(entry.into_owned()).await;
+        let io_result = match write_result {
+            Ok(offset) => self.storage.fsync().await.map(|()| offset),
+            Err(error) => Err(error),
+        };
+        let offset = match io_result {
+            Ok(offset) => {
+                self.pending_truncate.set(None);
+                offset
+            }
+            Err(error) => {
+                // Best-effort immediate rollback. If the underlying disk fault
+                // is still active and `truncate` fails too, `pending_truncate`
+                // stays armed so the next append truncates before writing.
+                match self.storage.truncate(rollback_offset).await {
+                    Ok(()) => {
+                        self.pending_truncate.set(None);
+                        tracing::warn!(
+                            target: "iggy.journal",
+                            rollback_offset,
+                            %error,
+                            "rolled back metadata WAL after failed append"
+                        );
+                    }
+                    Err(truncate_error) => {
+                        tracing::warn!(
+                            target: "iggy.journal",
+                            rollback_offset,
+                            %error,
+                            %truncate_error,
+                            "deferred metadata WAL rollback after failed append"
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         let mut headers = self.headers.borrow_mut();
         let mut offsets = self.offsets.borrow_mut();
@@ -3235,6 +3321,155 @@ mod tests {
             .map(|entry| entry.map(|entry| entry.header().op))
             .expect_err("op 1 read the entry of another op");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[compio::test]
+    async fn given_fsync_failure_after_write_when_retrying_append_should_not_leave_mid_file_hole() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        let op1 = make_identity_sealed_prepare(1, 64, 0);
+        let op2 = make_identity_sealed_prepare(2, 14, op1.header().checksum);
+        let op3 = make_identity_sealed_prepare(3, 64, op2.header().checksum);
+
+        journal.append(op1.deep_copy()).await.unwrap();
+        let boundary = journal.storage_ref().file_len();
+
+        // Simulate buffered write succeeding while `fsync()` returns EIO.
+        journal
+            .storage_ref()
+            .inject_next_fsync_error(io::ErrorKind::Other);
+        let err = journal
+            .append(op2.deep_copy())
+            .await
+            .expect_err("injected fsync error must fail append");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(journal.last_op(), Some(1));
+        assert!(journal.header(2).is_none());
+        assert_eq!(
+            journal.storage_ref().file_len(),
+            boundary,
+            "cursor must roll back to pre-append boundary"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            boundary,
+            "physical WAL must be truncated to pre-append boundary"
+        );
+
+        // Retrying op 2 and appending op 3 must land contiguously at `boundary`.
+        journal.append(op2.deep_copy()).await.unwrap();
+        journal.append(op3.deep_copy()).await.unwrap();
+        let expected_len = boundary + u64::from(op2.header().size) + u64::from(op3.header().size);
+        assert_eq!(journal.storage_ref().file_len(), expected_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), expected_len);
+
+        drop(journal);
+        let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+        assert_eq!(reopened.last_op(), Some(3));
+        assert_live_entries(&reopened, &[op1, op2, op3]).await;
+    }
+
+    #[compio::test]
+    async fn given_fsync_and_immediate_truncate_both_fail_when_disk_heals_should_repair_before_next_append()
+     {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        let op1 = make_identity_sealed_prepare(1, 64, 0);
+        let op2 = make_identity_sealed_prepare(2, 14, op1.header().checksum);
+        let op3 = make_identity_sealed_prepare(3, 64, op2.header().checksum);
+
+        journal.append(op1.deep_copy()).await.unwrap();
+        let boundary = journal.storage_ref().file_len();
+
+        // Both fsync and immediate rollback truncate fail (active EIO window).
+        journal
+            .storage_ref()
+            .inject_next_fsync_error(io::ErrorKind::Other);
+        journal
+            .storage_ref()
+            .inject_next_truncate_error(io::ErrorKind::Other);
+        assert!(journal.append(op2.deep_copy()).await.is_err());
+        assert_eq!(journal.pending_truncate.get(), Some(boundary));
+
+        // Simulate Linux ext4 dropping the failed dirty writeback bytes to zeroes.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut raw = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            raw.seek(SeekFrom::Start(boundary)).unwrap();
+            raw.write_all(&vec![0u8; op2.header().size as usize])
+                .unwrap();
+            raw.sync_all().unwrap();
+        }
+
+        // While truncate still fails, subsequent appends must be refused rather
+        // than writing past the zeroed hole.
+        journal
+            .storage_ref()
+            .inject_next_truncate_error(io::ErrorKind::Other);
+        assert!(journal.append(op2.deep_copy()).await.is_err());
+        assert_eq!(journal.pending_truncate.get(), Some(boundary));
+        assert_eq!(journal.last_op(), Some(1));
+
+        // Once the transient disk fault heals, the next append truncates the
+        // zeroed hole first, writes op 2 at `boundary`, and reopens cleanly.
+        journal.append(op2.deep_copy()).await.unwrap();
+        assert_eq!(journal.pending_truncate.get(), None);
+        journal.append(op3.deep_copy()).await.unwrap();
+
+        drop(journal);
+        let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+        assert_eq!(reopened.last_op(), Some(3));
+        assert_live_entries(&reopened, &[op1, op2, op3]).await;
+    }
+
+    #[compio::test]
+    async fn given_shorter_replacement_after_failed_fsync_when_reopening_should_have_no_trailing_bytes()
+     {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        let op1 = make_identity_sealed_prepare(1, 64, 0);
+        let long_op2 = make_identity_sealed_prepare(2, 256, op1.header().checksum);
+        let short_op2 = make_identity_sealed_prepare(2, 16, op1.header().checksum);
+
+        journal.append(op1.deep_copy()).await.unwrap();
+        let boundary = journal.storage_ref().file_len();
+
+        journal
+            .storage_ref()
+            .inject_next_fsync_error(io::ErrorKind::Other);
+        assert!(journal.append(long_op2).await.is_err());
+
+        journal.append(short_op2.deep_copy()).await.unwrap();
+        let expected_len = boundary + u64::from(short_op2.header().size);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), expected_len);
+
+        drop(journal);
+        let reopened = PrepareJournal::open(&path, 0).await.unwrap();
+        assert_eq!(reopened.last_op(), Some(2));
+        assert_live_entries(&reopened, &[op1, short_op2]).await;
+    }
+
+    #[compio::test]
+    async fn concurrent_appends_are_refused_not_raced() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("journal.wal");
+        let journal = PrepareJournal::open(&path, 0).await.unwrap();
+        let op1 = make_identity_sealed_prepare(1, 64, 0);
+        let op2 = make_identity_sealed_prepare(2, 64, op1.header().checksum);
+
+        let results: [_; 2] =
+            futures::join!(journal.append(op1.deep_copy()), journal.append(op2)).into();
+        let (winners, losers): (Vec<_>, Vec<_>) =
+            results.into_iter().partition(std::result::Result::is_ok);
+        assert_eq!(winners.len(), 1);
+        assert_eq!(losers.len(), 1);
+        assert_eq!(
+            losers[0].as_ref().unwrap_err().kind(),
+            io::ErrorKind::ResourceBusy
+        );
     }
 
     /// Reads each of `expected`, which must return its own bytes.
