@@ -14,7 +14,7 @@ import {
   ProtocolFrameError,
   ResponseError,
 } from "apache-iggy";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const HTTP_NODES = (
   process.env.IGGY_HTTP_NODES ??

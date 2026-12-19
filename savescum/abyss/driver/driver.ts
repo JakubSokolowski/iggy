@@ -1,4 +1,4 @@
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const NODES = (
   process.env.IGGY_NODES ??
