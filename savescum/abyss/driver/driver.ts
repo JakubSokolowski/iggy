@@ -367,10 +367,15 @@ let segDelPostTags = new Set<string>();
 let segDelMaxSinceDelete = 0;
 
 // 3. Auto-commit consumer offset tracker (TOPIC_AUTOCOMMIT)
+// Poll auto_commit is asynchronous by contract (docs/server/durability.mdx): a 200 OK poll
+// does not confirm quorum commit or persistence, even with consumer_offset_durability=persisted,
+// and an uncommitted queued auto-commit may be discarded on view change. We still exercise the
+// path under faults and verify any observed stored_offset stays within valid bounds.
 let autoCommitBusy = false;
 const AUTO_COMMIT_CID = 500;
 let autoCommitNextReadOff = 0;
-let autoCommitAckedStored = -1;
+let autoCommitMaxPolled = -1;
+let autoCommitAttemptedMax = -1;
 
 // 4. Delete consumer offset resurrection tracker (TOPIC_WAL)
 let delOffBusy = false;
@@ -694,10 +699,16 @@ async function opAutoCommitCycle(workerId: number): Promise<void> {
     const node = sdk.randomChoice(NODES);
     if (sdk.randomInt(2) === 0 && acAcked.size > autoCommitNextReadOff) {
       // Committing polls require POST .../messages/deferred (GET with auto_commit=true is rejected).
+      // Record the highest offset this request could auto-commit BEFORE sending so timed-out
+      // requests that still execute on the server remain within autoCommitAttemptedMax.
+      const readOff = autoCommitNextReadOff;
+      if (readOff + 1 > autoCommitAttemptedMax) {
+        autoCommitAttemptedMax = readOff + 1;
+      }
       const res = await apiReq(
         node,
         "POST",
-        `/streams/${STREAM_NAME}/topics/${TOPIC_AUTOCOMMIT}/messages/deferred?consumer_id=${AUTO_COMMIT_CID}&partition_id=0&kind=offset&value=${autoCommitNextReadOff}&count=2&auto_commit=true&wait_us=0`,
+        `/streams/${STREAM_NAME}/topics/${TOPIC_AUTOCOMMIT}/messages/deferred?consumer_id=${AUTO_COMMIT_CID}&partition_id=0&kind=offset&value=${readOff}&count=2&auto_commit=true&wait_us=0`,
         undefined,
         1200
       );
@@ -707,17 +718,24 @@ async function opAutoCommitCycle(workerId: number): Promise<void> {
           : [];
         if (msgs.length > 0) {
           const maxOff = extractOffset(msgs[msgs.length - 1]);
+          if (maxOff > autoCommitAttemptedMax) {
+            autoCommitAttemptedMax = maxOff;
+          }
           if (maxOff >= autoCommitNextReadOff) {
             autoCommitNextReadOff = maxOff + 1;
-            if (maxOff > autoCommitAckedStored) {
-              autoCommitAckedStored = maxOff;
+            if (maxOff > autoCommitMaxPolled) {
+              autoCommitMaxPolled = maxOff;
               sdk.reachable("auto_commit_ok");
-              sdk.explore("auto_commit_off", String(Math.min(20, autoCommitAckedStored)));
+              sdk.explore("auto_commit_off", String(Math.min(20, autoCommitMaxPolled)));
             }
           }
         }
       }
-    } else if (autoCommitAckedStored >= 0) {
+    } else if (autoCommitAttemptedMax >= 0) {
+      // Poll auto_commit is asynchronous: 404 (not yet committed) or a stored_offset lower than
+      // autoCommitMaxPolled (in-memory queued auto-commit discarded on failover) is valid by
+      // contract. Assert only that any returned stored_offset is non-negative and never exceeds
+      // either the partition's current_offset or what this consumer ever attempted to auto-commit.
       const res = await apiReq(
         node,
         "GET",
@@ -726,20 +744,31 @@ async function opAutoCommitCycle(workerId: number): Promise<void> {
         1000
       );
       if (!res.transportOk) return;
-      if (res.status === 404) {
-        console.error(`driver[w${workerId}]: BUG auto_commit_durable node=${node} exp>=${autoCommitAckedStored} got=404`);
-        await dumpDiag("ac_404", STREAM_NAME, TOPIC_AUTOCOMMIT);
-        sdk.always("auto_commit_durable", false, { node, expectedMin: autoCommitAckedStored, got: -1 });
-        await sdk.flush();
-      } else if (res.status === 200 && res.json && typeof res.json === "object") {
-        const stored = Number((res.json as Record<string, unknown>).stored_offset ?? -1);
-        if (!Number.isFinite(stored) || stored < autoCommitAckedStored) {
-          console.error(`driver[w${workerId}]: BUG auto_commit_durable node=${node} exp>=${autoCommitAckedStored} got=${stored}`);
-          await dumpDiag("ac_roll", STREAM_NAME, TOPIC_AUTOCOMMIT);
-          sdk.always("auto_commit_durable", false, { node, expectedMin: autoCommitAckedStored, got: stored });
+      if (res.status === 200 && res.json && typeof res.json === "object") {
+        const body = res.json as Record<string, unknown>;
+        const stored = Number(body.stored_offset ?? -1);
+        const current = Number(body.current_offset ?? Number.NaN);
+        const valid =
+          Number.isFinite(stored) &&
+          Number.isInteger(stored) &&
+          stored >= 0 &&
+          stored <= autoCommitAttemptedMax &&
+          (!Number.isFinite(current) || stored <= current);
+        if (!valid) {
+          console.error(
+            `driver[w${workerId}]: BUG auto_commit_offset_valid node=${node} stored=${stored} current=${current} maxAttempted=${autoCommitAttemptedMax}`
+          );
+          await dumpDiag("ac_oob", STREAM_NAME, TOPIC_AUTOCOMMIT);
+          sdk.always("auto_commit_offset_valid", false, {
+            node,
+            stored,
+            current: Number.isFinite(current) ? current : -1,
+            maxAttempted: autoCommitAttemptedMax,
+          });
           await sdk.flush();
         } else {
-          sdk.always("auto_commit_durable", true);
+          sdk.reachable("auto_commit_observed");
+          sdk.always("auto_commit_offset_valid", true);
         }
       }
     }
