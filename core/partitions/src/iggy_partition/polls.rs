@@ -100,7 +100,7 @@ where
         }
         // Only now: a failed read of a history or an owner that was replaced
         // meanwhile says nothing about the ones served now.
-        if let Some(error) = result.permanent_read_failure() {
+        if let Some(error) = result.read_failure() {
             return Err(error);
         }
         let mut replication = None;

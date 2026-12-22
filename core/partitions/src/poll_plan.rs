@@ -532,21 +532,17 @@ impl PollReadResult {
         self.read_error.take().map_or_else(|| Ok(self), Err)
     }
 
-    /// The error of a read that failed for good before it matched anything:
-    /// the data on disk is damaged, or the object store refused it.
+    /// The error of a read that failed before it matched anything.
     ///
-    /// A poll without a status on its reply shows a failed read as an empty
-    /// one, which a consumer waits out. This one never reads again, so the
-    /// owner refuses the poll with it instead, once the read's history and
-    /// owner prove to be the ones it still serves.
+    /// An empty reply would tell the consumer that the partition ends at the
+    /// offset it asked for, though messages that were acknowledged can follow.
+    /// So the owner refuses the poll with this error instead, once the read's
+    /// history and owner prove to be the ones it still serves. A failure that
+    /// a later read may get past is [`IggyError::TransientNotAccepted`], which
+    /// clients retry.
     #[must_use]
-    pub fn permanent_read_failure(&self) -> Option<IggyError> {
-        self.read_error.clone().filter(|error| {
-            matches!(
-                error,
-                IggyError::CannotReadMessage | IggyError::TieredReadFailed
-            )
-        })
+    pub fn read_failure(&self) -> Option<IggyError> {
+        self.read_error.clone()
     }
 
     /// Whether a consumer or a consumer group polled.
@@ -731,10 +727,9 @@ impl PollPlan {
     }
 
     /// Read the captured snapshot without changing consumer progress.
-    /// The owner decides whether legacy prefix results or strict errors apply.
-    /// Deferred polls report every failure through [`PollReadResult::checked`].
-    /// Immediate polls report one that no retry reads past, through
-    /// [`PollReadResult::permanent_read_failure`], and show any other as empty.
+    /// A read that failed before it matched anything is refused with its
+    /// error: a deferred poll through [`PollReadResult::checked`], an
+    /// immediate one through [`PollReadResult::read_failure`].
     pub async fn execute(self) -> PollReadResult {
         self.execute_with_limit(usize::MAX, usize::MAX).await
     }
@@ -961,8 +956,9 @@ pub enum DiskReadOutcome {
     /// (retention-recovery) without skipping anything.
     Empty,
     /// Walk stopped on an IO fault before matching anything. Fail-closed: the
-    /// caller returns an empty poll or an error, so the consumer cursor does
-    /// not advance past data that may still be present-but-unreadable.
+    /// caller refuses the poll with an error, so the consumer neither advances
+    /// past data that may still be present-but-unreadable nor takes it for the
+    /// end of the partition.
     Faulted(DiskFault),
 }
 

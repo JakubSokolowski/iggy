@@ -655,14 +655,10 @@ async fn given_a_failing_store_when_polling_should_map_the_error_to_its_class() 
         attach(&mut partition, Rc::new(Failing(error)));
         Box::pin(evict_sealed(&mut partition, directory.path())).await;
 
-        // Only a failure for good is shown to a poll whose reply has no status.
         let result = plan(&mut partition, PollingStrategy::offset(0))
             .execute()
             .await;
-        assert_eq!(
-            result.permanent_read_failure(),
-            (expected == IggyError::TieredReadFailed).then_some(IggyError::TieredReadFailed)
-        );
+        assert_eq!(result.read_failure(), Some(expected.clone()));
         forget_failures(&partition);
 
         assert_eq!(
@@ -676,10 +672,7 @@ async fn given_a_failing_store_when_polling_should_map_the_error_to_its_class() 
 async fn read_failed_for_good(partition: &mut IggyPartition<IggyMessageBus>) -> PollReadResult {
     forget_failures(partition);
     let result = plan(partition, PollingStrategy::offset(0)).execute().await;
-    assert_eq!(
-        result.permanent_read_failure(),
-        Some(IggyError::TieredReadFailed)
-    );
+    assert_eq!(result.read_failure(), Some(IggyError::TieredReadFailed));
     result
 }
 

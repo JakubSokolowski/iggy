@@ -1074,6 +1074,45 @@ async fn given_a_local_index_entry_past_its_segment_when_nothing_follows_should_
     }
 }
 
+/// A disk that fails a read for a moment still holds the messages. A poll
+/// answered with a successful empty reply would tell the consumer that the
+/// partition ends there, so the owner must refuse it for a retry.
+#[compio::test]
+async fn given_a_segment_that_cannot_be_read_now_when_completing_should_refuse_until_it_can() {
+    let (directory, mut partition) = Box::pin(partition_with_sealed_segments(&segment_records(
+        2 * BATCHES_PER_SEGMENT,
+    )))
+    .await;
+    let consumer = PollingConsumer::Consumer(1, 0);
+    let args = PollingArgs::new(PollingStrategy::offset(0), 10, true);
+    let log = directory.path().join(format!("{:020}.log", 0));
+    let hidden = directory.path().join("hidden");
+    std::fs::rename(&log, &hidden).unwrap();
+    partition.log.invalidate_sealed_read_state();
+
+    let plan = partition.build_poll_plan(consumer, &args, false);
+    assert!(matches!(plan.tier, PollTier::Disk { .. }));
+    let result = plan.execute().await;
+    assert_eq!(result.message_count, 0);
+    assert_eq!(
+        partition.complete_poll(result).err(),
+        Some(IggyError::TransientNotAccepted)
+    );
+    assert_eq!(
+        partition.get_consumer_offset(consumer),
+        None,
+        "a refused poll stores no offset"
+    );
+
+    std::fs::rename(&hidden, &log).unwrap();
+    let result = partition
+        .build_poll_plan(consumer, &args, false)
+        .execute()
+        .await;
+    assert_eq!(u64::from(result.message_count), 2 * BATCHES_PER_SEGMENT);
+    assert!(partition.complete_poll(result).is_ok());
+}
+
 /// Make `entry` the only one in the index of the sealed segment at
 /// `start_offset`, and have the next poll read it.
 pub(super) fn damage_index(

@@ -138,7 +138,7 @@ impl PollReadResult {
             if self.truncated && self.read_error.is_none() {
                 return Err(IggyError::TransientNotAccepted);
             }
-            if self.permanent_read_failure().is_none() {
+            if self.read_error.is_none() {
                 if !permit.try_resize(head) {
                     return Err(IggyError::TransientNotAccepted);
                 }
